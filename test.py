@@ -203,6 +203,24 @@ class TestPool(unittest.TestCase):
             p.release([])
 
     @torch.inference_mode()
+    def test_incremental_offsets(self):
+        p = self.model.pool
+        p.begin(2)
+        try:
+            old = p.reserve([16, 16])
+            for n in range(2, 27):
+                pages = p.reserve([n * 16, 16])
+                self.assertTrue(torch.equal(old[:, 0, :n-1], pages[:, 0, :n-1]))
+                self.assertTrue(torch.equal(old[:, 1, 0], pages[:, 1, 0]))
+                self.assertEqual(pages[0, 0, n-1].item() % 48, (n-1) % 24)
+                self.assertEqual(pages[:, 0].unique().numel(), 48 * n)
+                old = pages
+            p.release([0])
+            self.assertTrue(torch.equal(p.reserve([26 * 16])[:, 0], old[:, 0]))
+        finally:
+            p.release([])
+
+    @torch.inference_mode()
     def test_round_boundary(self):
         p = self.model.pool
         p.begin(2)

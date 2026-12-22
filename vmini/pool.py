@@ -125,14 +125,18 @@ class Pool:
             for row, count in zip(self.rows, counts):
                 width = count - len(row)
                 rows.append(row + list(range(pos, pos + width)))
-                spans.extend([(pos, width)] * width)
+                # A one-page append owns two complete units. Rotate their
+                # layer offsets across pages without touching any existing KV.
+                # Keep consecutive prefill pages packed as before.
+                phase = len(row) % HALF if width == 1 else 0
+                spans.extend([(pos, width, phase)] * width)
                 pos += width
             pairs = torch.cat((self.pairs, self.free[:needed].view(-1, 2)))
-            start, width = torch.tensor(spans, dtype=torch.int32, device=pairs.device).unbind(1)
+            start, width, phase = torch.tensor(spans, dtype=torch.int32, device=pairs.device).unbind(1)
             index = torch.arange(self.used, total, device=pairs.device, dtype=torch.int32)
             within = (self.layer_ids % HALF) * width + (index - start)
             unit = pairs[start + within // HALF, self.layer_ids // HALF]
-            added = unit * (2 * HALF) + within % HALF
+            added = unit * (2 * HALF) + (within + phase) % HALF
             self.page_ids = torch.cat((self.page_ids, added), dim=1)
             self.free = self.free[needed:]
             self.rows, self.pairs = rows, pairs
