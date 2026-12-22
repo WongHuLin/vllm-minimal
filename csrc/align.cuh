@@ -6,12 +6,11 @@
 namespace {
 constexpr int experts = 128;
 constexpr int tile = 256;
-constexpr int block_size = 16;
 
 // Rank each routing position within its expert in this tile. Warp counts are
 // ordered by warp index; the match mask orders equal IDs within one warp.
 __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
-                            int* owners, int* ranks, int* counts) {
+                            int* owners, int* ranks, int* counts, int block_size) {
     __shared__ int hist[tile / 32][experts + 1];
     int t = threadIdx.x;
     int pos = blockIdx.x * tile + t;
@@ -43,7 +42,7 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
 }
 
 // Counts become absolute starting positions for each (tile, expert).
-__global__ void prefix_tiles(int* counts, int tiles, int* padded) {
+__global__ void prefix_tiles(int* counts, int tiles, int* padded, int block_size) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -62,7 +61,7 @@ __global__ void prefix_tiles(int* counts, int tiles, int* padded) {
 }
 
 __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int* counts,
-                             int* sorted, int* owners) {
+                             int* sorted, int* owners, int block_size) {
     int pos = blockIdx.x * tile + threadIdx.x;
     if (pos >= n) return;
     int expert = static_cast<int>(ids[pos]);
@@ -73,13 +72,13 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 }
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
-                       int* padded, int* work) {
+                       int* padded, int* work, int block_size) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
-                                            sorted, owners, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, padded);
-    scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners);
+                                            sorted, owners, work, counts, block_size);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, padded, block_size);
+    scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, block_size);
     return cudaGetLastError();
 }
 }  // namespace

@@ -4,10 +4,10 @@
    using Adtype = MarlinScalarType<a_type_id>;
    using Cdtype = MarlinScalarType<c_type_id>;
 +  // One M tile per grid row. The X axis covers N once, with no split K.
-+  const int row = blockIdx.y * 16;
++  const int row = blockIdx.y * (16 * thread_m_blocks);
 +  A0 += row * (lda / 8);
 +  C0 += row * (prob_n / 8);
-+  prob_m = min(prob_m - row, 16);
++  prob_m = min(prob_m - row, 16 * thread_m_blocks);
    const int4* A = A0;
    int4* C = C0;
 --- moe.h
