@@ -31,15 +31,15 @@ tokens = model.generate([[785, 6722, 315, 9625, 374]], max_tokens=12)
 print(tokens, model.pool.peak_pages)
 ```
 
-| 配置 | 行为 |
-|---|---|
-| `LLM(path)` | 全驻留，作为逐位对照 |
-| `LLM(path, gpu_expert_slots=96)` | 每层固定 96 个槽，KV 独立分配 |
-| `LLM(path, gpu_expert_slots=128, kv_base_pages=0)` | 初始每层 128 槽，按需借槽给 KV |
+| 版本 | 配置 | 行为 |
+|---|---|---|
+| V0 | `LLM(path)` | 全驻留，作为逐位对照 |
+| V1 | `LLM(path, gpu_expert_slots=96)` | 每层固定 96 个槽，KV 独立分配 |
+| V2 | `LLM(path, gpu_expert_slots=128, kv_base_pages=0)` | 初始每层 128 槽，按需借槽给 KV |
 
 每层槽数上限为 1 到 128。固定卸载和动态池均只卸载 INT4 专家权重，CPU 锁页内存保存 13.5 GiB 打包权重，scale 常驻 GPU。缺失时按需回填，活跃专家超过槽数时分批计算。
 
-## V3 动态池
+## V2 动态显存池
 
 指定 `kv_base_pages` 开启共享池。初始页数可为 0，每层仅一槽时须至少有一页。池容量为 `108 MiB × 每层槽数上限 + 1.5 MiB × 初始页数`，另需常驻参数、索引和工作区。
 
