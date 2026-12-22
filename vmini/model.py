@@ -17,23 +17,23 @@ ops = torch.ops.vmini
 
 @triton.jit
 def _project(X, W, Y, M, N: tl.constexpr, K: tl.constexpr):
-    tl.static_assert(N % 64 == 0 and K % 64 == 0)  # Fixed router and LM head widths
+    # Keep the same reduction tree across batch sizes.
     m = tl.program_id(0) * 16 + tl.arange(0, 16)
     n = tl.program_id(1) * 64 + tl.arange(0, 64)
     k = tl.arange(0, 64)
     acc = tl.full((16, 64), 0, tl.float32)
     for j in range(K // 64):
         x = tl.load(X + m[:, None] * K + j * 64 + k[None, :], m[:, None] < M, 0)
-        w = tl.load(W + n[None, :] * K + j * 64 + k[:, None])
+        w = tl.load(W + n[None, :] * K + j * 64 + k[:, None], n[None, :] < N, 0)
         acc = tl.dot(x, w, acc)
-    tl.store(Y + m[:, None] * N + n[None, :], acc, m[:, None] < M)
+    tl.store(Y + m[:, None] * N + n[None, :], acc, (m[:, None] < M) & (n[None, :] < N))
 
 
 def project(x, weight):
     m, k = x.shape
     n = weight.size(0)
     y = x.new_empty((m, n))
-    _project[(triton.cdiv(m, 16), n // 64)](x, weight, y, m, n, k, num_warps=4)
+    _project[(triton.cdiv(m, 16), triton.cdiv(n, 64))](x, weight, y, m, n, k, num_warps=4)
     return y
 
 
