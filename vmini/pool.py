@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Round-robin lending across layers, LRU within each layer. One unit holds 24 layers of one KV page."""
 import torch
+from . import kv_layout
 
 LAYERS = 48
 HALF = 24
@@ -115,25 +116,18 @@ class Pool:
         if total > self.capacity:
             raise ValueError(f"KV requires {total} pages, pool supports {self.capacity}")
         pos = self.used
+        pending = None
         if total > pos:
             needed = 2 * (total - pos)
             if needed > self.free.numel():
                 self._borrow((needed - self.free.numel() + 2) // 3)
-            # Newly allocated pages of a request share a lifetime. Within
-            # each 24-layer group, place its successive pages side by side.
-            rows, spans = [], []
+            rows = []
             for row, count in zip(self.rows, counts):
                 width = count - len(row)
                 rows.append(row + list(range(pos, pos + width)))
-                spans.extend([(pos, width)] * width)
                 pos += width
             pairs = torch.cat((self.pairs, self.free[:needed].view(-1, 2)))
-            start, width = torch.tensor(spans, dtype=torch.int32, device=pairs.device).unbind(1)
-            index = torch.arange(self.used, total, device=pairs.device, dtype=torch.int32)
-            within = (self.layer_ids % HALF) * width + (index - start)
-            unit = pairs[start + within // HALF, self.layer_ids // HALF]
-            added = unit * (2 * HALF) + within % HALF
-            self.page_ids = torch.cat((self.page_ids, added), dim=1)
+            self.page_ids, pending = kv_layout.extend(pairs, self.layer_ids, self.page_ids, self.rows, rows)
             self.free = self.free[needed:]
             self.rows, self.pairs = rows, pairs
             self.peak_pages = max(self.peak_pages, total)
@@ -146,6 +140,9 @@ class Pool:
             ids = torch.nn.functional.pad(ids, (0, -size % 4))
             pages = self.page_ids.index_select(1, ids)
             self.pages = pages[:, :size].view(LAYERS, -1, width)
+        # Finish allocating metadata before modifying any live KV on this stream.
+        if pending is not None:
+            kv_layout.transpose(self.arena, self.pairs, pending, kv_layout.GROUP)
         return self.pages
 
     def release(self, keep):
