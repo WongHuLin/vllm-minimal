@@ -1,4 +1,4 @@
-# vLLM Minimal
+# vLLM Minimal · V2 动态显存池
 
 单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。只提供固定批次的贪心生成。运行时使用 PyTorch、Triton、safetensors 和本地编译的 `vmini/ops.so`，不导入 vLLM Python 包。
 
@@ -26,25 +26,17 @@ CUDA_VISIBLE_DEVICES=0 python test.py
 import os
 from vmini import LLM
 
-model = LLM(os.environ["MODEL"], gpu_expert_slots=128, kv_base_pages=0)
+model = LLM(os.environ["MODEL"])
 tokens = model.generate([[785, 6722, 315, 9625, 374]], max_tokens=12)
 print(tokens, model.pool.peak_pages)
 ```
 
-| 版本 | 配置 | 行为 |
-|---|---|---|
-| V0 | `LLM(path)` | 全驻留，作为逐位对照 |
-| V1 | `LLM(path, gpu_expert_slots=96)` | 每层固定 96 个槽，KV 独立分配 |
-| V2 | `LLM(path, gpu_expert_slots=128, kv_base_pages=0)` | 初始每层 128 槽，按需借槽给 KV |
+V2 默认使用动态池。`LLM(path)` 等同于 `LLM(path, gpu_expert_slots=128, kv_base_pages=0)`。每层上限为 1–128 个槽。初始 KV 页数可以为 0，若每层仅一个槽则至少需要一页。CPU 锁页内存保存 13.5 GiB 的打包权重，所有 scale 常驻 GPU。
 
-每层槽数上限为 1 到 128。固定卸载和动态池均只卸载 INT4 专家权重，CPU 锁页内存保存 13.5 GiB 打包权重，scale 常驻 GPU。缺失时按需回填，活跃专家超过槽数时分批计算。
+## 借还规则
 
-## V2 动态显存池
+- 共享池大小为 `108 MiB × 每层槽数上限 + 1.5 MiB × 初始页数`，不含其他参数和工作区。每个单元为 768 KiB。W13 使用两个单元，W2 使用一个，地址可不连续。每页 KV 用两个单元，分别保存前后 24 层的 16 个 token。
+- KV 先用空闲单元，再从第 0 到第 47 层轮转借槽。层内先借空槽，再按 LRU 淘汰。每层至少留一个槽，各层相差最多一个槽。需求超出容量时，在写入前抛出 ValueError 并归还借槽。
+- 请求结束时直接释放单元，凑齐三个就逆序归还一槽。保留专家与存活 KV 的地址不变。批次结束时容量全部恢复，缺失权重按需回填。
 
-指定 `kv_base_pages` 开启共享池。初始页数可为 0，每层仅一槽时须至少有一页。池容量为 `108 MiB × 每层槽数上限 + 1.5 MiB × 初始页数`，另需常驻参数、索引和工作区。
-
-- 一个单元为 768 KiB。一个专家的 W13 占两个单元，W2 占一个。两个单元组成一页 KV，分别服务前后 24 层，各保存 16 个 token。物理地址可以不连续。
-- KV 先用空闲单元，再从第 0 到第 47 层轮转借槽。层内先借空槽，再淘汰最久未用的专家。每层至少留一槽，各层槽数最多相差一。超出容量时在写入前抛出 ValueError 并归还借槽。
-- 请求结束时直接释放单元，每满三个逆序归还一槽。保留的专家和存活 KV 不搬移。批次结束后容量全部恢复，归还槽按需回填。
-
-`model.pool.slots` 为各层可用槽数，`model.pool.peak_pages` 为最近一批的 KV 峰值页数。确定性验证范围为上述 A10 工具链，未验证跨架构一致性。
+`model.pool.slots` 为各层可用槽数，`model.pool.peak_pages` 为最近一批的 KV 峰值页数。逐位一致性只在上述 A10 工具链上验证。

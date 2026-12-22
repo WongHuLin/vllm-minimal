@@ -34,7 +34,6 @@ class Layer:
     gate: torch.Tensor
     w13: tuple
     w2: tuple
-    cache: tuple
 
 
 def pack(get, *names):
@@ -57,7 +56,7 @@ def pack(get, *names):
     return torch.ops.vmini.gptq_marlin_repack(w, w.size(0) * 8, w.size(1), 4, False), s
 
 
-def load(path, slots, pool=None):
+def load(path, pool):
     with safe_open(path / "model.safetensors", framework="pt", device="cpu") as f:
         def fp16(key, *shape):
             t = f.get_tensor(key + ".weight")
@@ -70,26 +69,13 @@ def load(path, slots, pool=None):
             attn = prefix + "self_attn."
             mlp = prefix + "mlp."
 
-            cache = []
-
             def bank(*parts):
                 rows = [pack(f.get_tensor, *(f"{mlp}experts.{e}.{p}_proj" for p in parts))
                         for e in range(128)]
                 w, scales = (torch.stack(column) for column in zip(*rows))
-                if pool or slots < 128:
-                    # All experts may be evicted. Keep immutable packed weights
-                    # in host memory, and keep all scales in expert ID order.
-                    cache.append(torch.empty_like(w, device="cpu", pin_memory=True).copy_(w))
-                    w = pool.install(i, parts == ("down",), w) if pool else w[:slots].clone()
-                return w, scales
-
-            w13, w2 = bank("gate", "up"), bank("down")
-            if pool:
-                cache.extend((pool.state[i], pool.arena))
-            elif cache:
-                state = torch.zeros((2, slots), dtype=torch.int32, device="cuda")
-                state[0] = torch.arange(slots, device="cuda")  # owners, then idle steps
-                cache.append(state)
+                pool.install(i, parts == ("down",), w)
+                host = torch.empty_like(w, device="cpu", pin_memory=True).copy_(w)
+                return host, scales
 
             return Layer(
                 fp16(prefix + "input_layernorm", 2048),
@@ -97,7 +83,7 @@ def load(path, slots, pool=None):
                 fp16(attn + "q_norm", 128), fp16(attn + "k_norm", 128),
                 pack(f.get_tensor, attn + "o_proj"),
                 fp16(prefix + "post_attention_layernorm", 2048),
-                fp16(mlp + "gate", 128, 2048), w13, w2, tuple(cache),
+                fp16(mlp + "gate", 128, 2048), bank("gate", "up"), bank("down"),
             )
 
         return (fp16("model.embed_tokens", 151936, 2048), [layer(i) for i in range(48)],

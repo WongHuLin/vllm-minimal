@@ -105,7 +105,7 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
     }
     int e = threadIdx.x;
     int size = (total + block_size - 1) / block_size * block_size;
-    int rank = state ? plan_slots(size, slots, state, plan, pitch) : e;
+    int rank = plan_slots(size, slots, state, plan, pitch);
     __shared__ int offsets[experts];
     offsets[rank] = size;
     __syncthreads();
@@ -129,7 +129,7 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
     int dest = counts[blockIdx.x * experts + expert] + ranks[pos];
     sorted[dest] = pos;
     if (dest % block_size == 0)
-        owners[dest / block_size] = plan ? plan->owner[expert] : expert * 129;
+        owners[dest / block_size] = plan->owner[expert];
 }
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
@@ -140,7 +140,7 @@ cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, 
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, work, counts);
     prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch);
-    scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, state ? plan : nullptr);
+    scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, plan);
     return cudaGetLastError();
 }
 }  // namespace

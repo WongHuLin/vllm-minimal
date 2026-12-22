@@ -23,8 +23,7 @@ class Pool:
                                    dtype=torch.float16, device="cuda")
         self.arena = self.storage.view(torch.int32).view(-1, UNIT_WORDS)
         # Every layer addresses the same arena through its own FA2 page IDs.
-        kv = self.storage.flatten(0, 1).transpose(0, 1)
-        self.cache = kv.expand(LAYERS, *kv.shape)
+        self.cache = self.storage.flatten(0, 1).transpose(0, 1)
         self.free = torch.arange(n, len(self.storage), device="cuda", dtype=torch.int32)
         self.pairs = self.free[:0].view(0, 2)
         self.borrowed = 0
@@ -50,9 +49,9 @@ class Pool:
         start = (3 * layer + (2 if down else 0)) * s
         data = weights[:s].view(s, -1, UNIT_WORDS).transpose(0, 1)
         self.arena.narrow(0, start, data.size(0) * s).view_as(data).copy_(data)
-        # Pack before slicing so even a single W2 index is 16-byte aligned.
-        ids = self.units[layer]
-        return (ids[:, 2:] if down else ids[:, :2]).contiguous()[:s]
+
+    def layer(self, i):
+        return self.units[i, :self.slots[i]], self.state[i], self.arena
 
     def begin(self, batch):
         if self.rows or torch.cuda.current_stream() != self.stream:
@@ -64,13 +63,7 @@ class Pool:
         # Outstanding loans are the prefix of the sequence 0..47, 0..47, ...
         rounds, extra = divmod(borrowed, LAYERS)
         counts = [self.max_slots - rounds - (i < extra) for i in range(LAYERS)]
-        up, down = units[:, :, :2].contiguous(), units[:, :, 2:].contiguous()
-        views = [(up[i, :n], down[i, :n], state[i]) for i, n in enumerate(counts)]
         self.units, self.state, self.slots, self.borrowed = units, state, counts, borrowed
-        for layer, (a, b, meta) in zip(self.layers, views):
-            layer.w13 = a, layer.w13[1]
-            layer.w2 = b, layer.w2[1]
-            layer.cache = (*layer.cache[:2], meta, self.arena)
 
     def _borrow(self, count):
         # In each layer take empty slots first, then the oldest. Break ties

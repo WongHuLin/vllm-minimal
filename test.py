@@ -39,42 +39,46 @@ class TestGreedy(unittest.TestCase):
 
     @torch.inference_mode()
     def test_bitwise_logits(self):
-        def run(rows):
-            pages = torch.arange(4 * rows, device="cuda", dtype=torch.int32).view(rows, 4)
-            cache = self.model.embedding.new_empty((48, 2, 4 * rows, 16, 4, 128))
-            return pages, cache
-
+        model = self.model
+        pool = model.pool
         prompt = CODE * 4
-        full = self.model._step([prompt], [0], *run(1))
-        pages, cache = run(2)
-        self.model._step([FRANCE, prompt[:-1]], [0, 0], pages, cache)
-        split = self.model._step([[13], prompt[-1:]], [len(FRANCE), len(prompt)-1], pages, cache)
-        self.assertTrue(torch.equal(full[0].view(torch.int16), split[1].view(torch.int16)))
+        pool.begin(1)
+        try:
+            full = model._step([prompt], [0], pool.reserve([len(prompt)]))
+        finally:
+            pool.release([])
+        pool.begin(2)
+        try:
+            model._step([FRANCE, prompt[:-1]], [0, 0], pool.reserve([len(FRANCE), len(prompt)-1]))
+            split = model._step([[13], prompt[-1:]], [len(FRANCE), len(prompt)-1],
+                                pool.reserve([len(FRANCE)+1, len(prompt)]))
+            self.assertTrue(torch.equal(full[0].view(torch.int16), split[1].view(torch.int16)))
+        finally:
+            pool.release([])
 
     @torch.inference_mode()
     def test_expert_cache(self):
-        # Force all 128 experts, then change the working set and reuse the cache.
-        layer = self.model.layers[0]
-        w13, s13 = layer.w13
-        w2, s2 = layer.w2
-        host = [t.cpu().pin_memory() for t in (w13, w2)]
-        moe = torch.ops.vmini.moe
-        torch.manual_seed(42)
-        for slots in (1, 7, 32, 96, 127):
-            a, b = w13[:slots].clone(), w2[:slots].clone()
-            state = torch.zeros(2, slots, dtype=torch.int32, device="cuda")
-            state[0] = torch.arange(slots, device="cuda")
-            for m in (32, 1, 9, 257, 2):
-                x = torch.randn(m, 2048, device="cuda", dtype=torch.float16)
-                gate = torch.randn(m, 128, device="cuda", dtype=torch.float16)
-                if m == 32:
-                    gate.view(-1, 16, 16, 8).diagonal(dim1=1, dim2=2).add_(20)
-                ref = moe(x, gate, w13, s13, w2, s2)
-                y = moe(x, gate, a, s13, b, s2, *host, state)
-                self.assertTrue(torch.equal(ref.view(torch.int16), y.view(torch.int16)), (slots, m))
-                ids = state[0].long()
+        # Force all experts through progressively smaller noncontiguous banks.
+        p, layer = self.model.pool, self.model.layers[0]
+        x = torch.randn(16, 2048, device="cuda", dtype=torch.float16)
+        gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
+        def run():
+            return torch.ops.vmini.moe(x, gate.clone(), *layer.w13, *layer.w2, *p.layer(0))
+
+        ref = run()
+        p.begin(1)
+        try:
+            for slots in (127, 96, 32, 7, 1):
+                p.reserve([16 * 72 * (128 - slots)])
+                self.assertEqual(p.slots[0], slots)
+                self.assertTrue(torch.equal(run().view(torch.int16), ref.view(torch.int16)))
+                ids = p.state[0, 0, :slots].long().cpu()
                 self.assertEqual(ids.unique().numel(), slots)
-                self.assertTrue(torch.equal(a, w13[ids]) and torch.equal(b, w2[ids]))
+                packed = p.arena[p.units[0, :slots].long()].cpu()
+                self.assertTrue(torch.equal(packed[:, :2].flatten(1), layer.w13[0][ids].flatten(1)))
+                self.assertTrue(torch.equal(packed[:, 2], layer.w2[0][ids].flatten(1)))
+        finally:
+            p.release([])
 
     def test_invalid_input(self):
         for slots in (0, 129, True, 2.5):
@@ -96,8 +100,8 @@ class TestPool(unittest.TestCase):
         gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
         x = torch.randn(16, 2048, dtype=torch.float16, device="cuda")
         def run(i):
-            l = p.layers[i]
-            return torch.ops.vmini.moe(x, gate.clone(), *l.w13, *l.w2, *l.cache)
+            l = self.model.layers[i]
+            return torch.ops.vmini.moe(x, gate.clone(), *l.w13, *l.w2, *p.layer(i))
 
         # Activate every expert to fill any empty slots from previous tests.
         for i in range(48):

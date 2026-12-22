@@ -23,10 +23,7 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
     check(q, q, ScalarType::Half, {rows, 32, 128});
     // The pool stores K and V together in each page. FA2 already uses
     // kv.stride(0/1) below for both the V pointer and the page stride.
-    if (kv.is_contiguous())
-        check(kv, q, ScalarType::Half, {2, blocks, 16, 4, 128});
-    else
-        check(torch::stable::transpose(kv, 0, 1), q, ScalarType::Half, {blocks, 2, 16, 4, 128});
+    check(torch::stable::transpose(kv, 0, 1), q, ScalarType::Half, {blocks, 2, 16, 4, 128});
     check(pages, q, ScalarType::Int, {batch, stride});
     check(starts, q, ScalarType::Int, {batch + 1});
     check(lengths, q, ScalarType::Int, {batch});
