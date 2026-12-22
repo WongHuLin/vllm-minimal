@@ -116,7 +116,7 @@ class Pool:
         if total > self.capacity:
             raise ValueError(f"KV requires {total} pages, pool supports {self.capacity}")
         pos = self.used
-        pending = None
+        pending = []
         if total > pos:
             needed = 2 * (total - pos)
             if needed > self.free.numel():
@@ -141,8 +141,8 @@ class Pool:
             pages = self.page_ids.index_select(1, ids)
             self.pages = pages[:, :size].view(LAYERS, -1, width)
         # Finish allocating metadata before modifying any live KV on this stream.
-        if pending is not None:
-            kv_layout.transpose(self.arena, self.pairs, pending, kv_layout.GROUP)
+        for ids, width, prev in pending:
+            kv_layout.transpose(self.arena, self.pairs, ids, width, prev)
         return self.pages
 
     def release(self, keep):

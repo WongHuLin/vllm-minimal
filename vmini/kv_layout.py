@@ -5,15 +5,16 @@ import triton
 import triton.language as tl
 
 GROUP = 24
+FIRST = 4
 
 
 @triton.jit
-def _transpose(DATA, PAIRS, IDS, G: tl.constexpr, TILE: tl.constexpr):
+def _transpose(DATA, PAIRS, IDS, G: tl.constexpr, PREV: tl.constexpr, TILE: tl.constexpr):
     # Each pair of off-diagonal cells belongs to exactly one program.
     # DATA is viewed as int32 to preserve all FP16 bit patterns.
     pair = tl.program_id(0)
     i, j = pair // G, pair % G
-    if i >= j:
+    if i // PREV >= j // PREV:
         return
     group = tl.program_id(1)
     tile = tl.program_id(2)
@@ -22,22 +23,22 @@ def _transpose(DATA, PAIRS, IDS, G: tl.constexpr, TILE: tl.constexpr):
     sub = (tile // 4) % (24 // G)
     start = tile // (4 * (24 // G)) * TILE
     ii = tl.load(IDS + group * G + i)
-    jj = tl.load(IDS + group * G + j)
+    jj = tl.load(IDS + group * G + (j // PREV) * PREV + i % PREV)
     u = tl.load(PAIRS + ii * 2 + half).to(tl.int64)
     v = tl.load(PAIRS + jj * 2 + half).to(tl.int64)
     offset = (plane * 24 + sub * G) * 4096 + start + tl.arange(0, TILE)
     a = DATA + (u * 48 + j) * 4096 + offset
-    b = DATA + (v * 48 + i) * 4096 + offset
+    b = DATA + (v * 48 + (i // PREV) * PREV + j % PREV) * 4096 + offset
     x = tl.load(a)
     y = tl.load(b)
     tl.store(a, y)
     tl.store(b, x)
 
 
-def transpose(arena, pairs, ids, group):
+def transpose(arena, pairs, ids, group, prev=1):
     tile = 1024
     grid = (group * group, ids.shape[0], 4 * (24 // group) * (4096 // tile))
-    _transpose[grid](arena, pairs, ids, group, tile)
+    _transpose[grid](arena, pairs, ids, group, prev, tile)
 
 
 def addresses(pairs, layers, ids, group):
@@ -50,19 +51,26 @@ def addresses(pairs, layers, ids, group):
 
 
 def extend(pairs, layers, old, previous, rows):
-    groups, move = [], []
-    for before, after in zip(previous, rows):
-        start = len(before) // GROUP * GROUP
-        for p in range(start, len(after) - GROUP + 1, GROUP):
-            group = after[p:p + GROUP]
-            groups.append(group)
-            if p < len(before):
-                move.append(group)
-    # Incomplete groups remain page-major until all their units are owned.
+    # One complete FA2 tile first, then all six tiles of the 24-page group.
     added = pairs[old.size(1):, layers[:, 0] // 24].T * 48 + layers % 24
     pages = torch.cat((old, added), dim=1)
-    if groups:
-        ids = torch.tensor(groups, device=pairs.device, dtype=torch.long)
-        pages.index_copy_(1, ids.flatten(), addresses(pairs, layers, ids, GROUP))
-    pending = torch.tensor(move, device=pairs.device, dtype=torch.long) if move else None
+    pending = []
+    prev = 1
+    for width in ((FIRST, GROUP) if FIRST else (GROUP,)):
+        groups, move = [], []
+        for before, after in zip(previous, rows):
+            start = len(before) // width * width
+            for p in range(start, len(after) - width + 1, width):
+                chunk = after[p:p + width]
+                if p < len(before):
+                    move.append(chunk)
+                if width == GROUP or p >= len(after) // GROUP * GROUP:
+                    groups.append(chunk)
+        if groups:
+            ids = torch.tensor(groups, device=pairs.device, dtype=torch.long)
+            pages.index_copy_(1, ids.flatten(), addresses(pairs, layers, ids, width))
+        if move:
+            ids = torch.tensor(move, device=pairs.device, dtype=torch.long)
+            pending.append((ids, width, prev))
+        prev = width
     return pages, pending
