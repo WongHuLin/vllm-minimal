@@ -73,13 +73,12 @@ class LLM:
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
         lengths = torch.tensor([i + n for i, n in zip(offsets, sizes)], dtype=torch.int32, device=self.device)
         pos = torch.tensor([p for i, n in zip(offsets, sizes) for p in range(i, i+n)], device=self.device)
-        if self.pool and cache is self.pool.cache:
-            write = [row[p // 16] * 16 + p % 16 for row, off, n in zip(self.pool.rows, offsets, sizes)
-                     for p in range(off, off + n)]
-        else:
-            write = [i * pages.size(1) * 16 + p for i, (off, n) in
-                     enumerate(zip(offsets, sizes)) for p in range(off, off + n)]
+        write = [i * pages.size(-1) * 16 + p for i, (off, n) in
+                 enumerate(zip(offsets, sizes)) for p in range(off, off + n)]
         slots = torch.tensor(write, device=self.device)
+        if pages.ndim == 3:
+            # Resolve every layer's writes from the same table FA2 reads.
+            slots = pages.flatten(1).index_select(1, slots // 16).long() * 16 + slots % 16
         ids = torch.tensor(list(chain.from_iterable(chunks)), device=self.device)
         residual = self.embedding[ids]
         x = self._norm(residual, self.layers[0].input_norm)
@@ -90,9 +89,10 @@ class LLM:
             q = self._norm(q.view(-1, 32, 128), layer.q_norm)
             k = self._norm(k.view(-1, 4, 128), layer.k_norm)
             ops.rotary_embedding(pos, q.flatten(1), k.flatten(1), 128, self.rope, True)
-            ops.reshape_and_cache_flash(k, v.view(-1, 4, 128), kv[0], kv[1], slots,
+            ops.reshape_and_cache_flash(k, v.view(-1, 4, 128), kv[0], kv[1],
+                                        slots[i] if slots.ndim == 2 else slots,
                                         "auto", self.scale, self.scale)
-            attn = ops.attention(q, kv, starts, lengths, pages, max(sizes))
+            attn = ops.attention(q, kv, starts, lengths, pages[i] if pages.ndim == 3 else pages, max(sizes))
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
             x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *layer.cache)

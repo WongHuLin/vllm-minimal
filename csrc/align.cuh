@@ -54,10 +54,11 @@ __device__ int rank_key(const int* keys, int i, int count) {
     return rank;
 }
 
-// Order hits by physical slot, then misses by ID. List slots in the same
+// Order hits by logical slot, then misses by ID. List slots in the same
 // hit order followed by inactive slots (oldest first). Reuse this list
 // cyclically only after a complete wave has consumed the previous weights.
-__device__ int plan_slots(int size, int slots, int* state, Plan* plan) {
+__device__ int plan_slots(int size, int slots, int* state, Plan* plan,
+                          const int* physical, int capacity) {
     __shared__ int active[experts], resident[experts], key[experts], order[experts];
     int e = threadIdx.x;
     active[e] = size != 0;
@@ -79,7 +80,11 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan) {
     __shared__ int used[experts];
     used[rank] = size;
     int slot = order[rank % slots];
-    int tag = slot * experts + e;
+    // State and LRU order use logical slots. Both Marlin and miss fills
+    // consume this same physical address, while scales use expert e.
+    int bank = physical ? physical[slot] : slot;
+    assert(static_cast<unsigned>(bank) < capacity);
+    int tag = bank * experts + e;
     plan->owner[e] = tag;
     plan->load[rank] = size && hit < 0 ? tag : -1;
     if (e < slots) state[slots + e] = age;
@@ -93,7 +98,8 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan) {
 }
 
 // Counts become absolute starting positions for each (tile, expert).
-__global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state) {
+__global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state,
+                             const int* physical, int capacity) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -105,7 +111,7 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
     }
     int e = threadIdx.x;
     int size = (total + block_size - 1) / block_size * block_size;
-    int rank = state ? plan_slots(size, slots, state, plan) : e;
+    int rank = state ? plan_slots(size, slots, state, plan, physical, capacity) : e;
     __shared__ int offsets[experts];
     offsets[rank] = size;
     __syncthreads();
@@ -133,12 +139,13 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 }
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
-                       Plan* plan, int* work, int slots, int* state) {
+                       Plan* plan, int* work, int slots, int* state,
+                       const int* physical, int capacity) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, owners, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, physical, capacity);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, state ? plan : nullptr);
     return cudaGetLastError();
 }

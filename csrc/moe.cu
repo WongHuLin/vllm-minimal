@@ -30,18 +30,23 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
                             const TorchTensor& w2, const TorchTensor& s2,
                             const std::optional<TorchTensor>& cpu13,
                             const std::optional<TorchTensor>& cpu2,
-                            const std::optional<TorchTensor>& state) {
+                            const std::optional<TorchTensor>& state,
+                            const std::optional<TorchTensor>& physical) {
     const int m = x.size(0), n = m * 8;
     STD_TORCH_CHECK(m > 0 && m <= 16384, "Invalid MoE row count");
     check(x, x, ScalarType::Half, {m, 2048});
     check(logits, x, ScalarType::Half, {m, 128});
-    const int slots = w13.size(0);
+    const int capacity_slots = w13.size(0);
+    const int slots = physical ? physical->size(0) : capacity_slots;
+    STD_TORCH_CHECK(slots <= capacity_slots && capacity_slots <= experts &&
+                    (!physical || state), "Invalid physical slot mapping");
+    if (physical) check(*physical, x, ScalarType::Int, {slots});
     STD_TORCH_CHECK(slots > 0 && slots <= experts && (slots == experts || state.has_value())
                     && cpu13.has_value() == state.has_value() && cpu2.has_value() == state.has_value(),
                     "Invalid expert cache");
     if (state) check(*state, x, ScalarType::Int, {2, slots});
-    check(w13, x, ScalarType::Int, {slots, 128, 3072});
-    check(w2, x, ScalarType::Int, {slots, 48, 4096});
+    check(w13, x, ScalarType::Int, {capacity_slots, 128, 3072});
+    check(w2, x, ScalarType::Int, {capacity_slots, 48, 4096});
     check(s13, x, ScalarType::Half, {128, 16, 1536});
     check(s2, x, ScalarType::Half, {128, 6, 2048});
     DeviceGuard guard(x.get_device_index());
@@ -91,7 +96,8 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     auto routed = torch::stable::empty({m, 8, 2048}, ScalarType::Half, std::nullopt, x.device());
     auto y = make(m, 2048, ScalarType::Half);
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state ? state->mutable_data_ptr<int>() : nullptr));
+                          reinterpret_cast<int*>(plan + 1), slots, state ? state->mutable_data_ptr<int>() : nullptr,
+                          physical ? physical->const_data_ptr<int>() : nullptr, capacity_slots));
     gemm(x, w13, s13, gate_up, 1536, 2048, host13, false);
     silu_and_mul(act, gate_up);
     gemm(act, w2, s2, routed, 2048, 768, host2, true);

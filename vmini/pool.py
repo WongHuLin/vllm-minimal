@@ -10,21 +10,16 @@ UP, DOWN = 48, 24
 PER_SLOT = UP + DOWN
 
 
-@triton.jit(do_not_specialize=["target", "max_slots", "pitch"])
-def _move_tail(storage, moves, target, max_slots, pitch, up: tl.constexpr):
-    # Each program copies one 32 KiB page. Sources are exclusively in the
-    # tail and destinations in the retained prefix, so copies cannot alias.
-    layer, pair, page = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i = (layer * tl.num_programs(1) + pair) * 2
-    dst = tl.load(moves + i + 1)
-    if dst < target:
-        src = tl.load(moves + i)
-        width = tl.where(page < up, up, tl.num_programs(2) - up)
-        offset = tl.where(page < up, page, max_slots * up + page - up)
-        base = storage + layer.to(tl.int64) * pitch + offset * 8192
-        for k in range(0, 8192, 1024):
-            ix = k + tl.arange(0, 1024)
-            tl.store(base + dst * width * 8192 + ix, tl.load(base + src * width * 8192 + ix))
+@triton.jit
+def _compact_kv(storage, pages, pairs, layer_stride, page_stride):
+    # Only live KV pages move on early EOS. Sources and holes are disjoint.
+    layer, pair = tl.program_id(0), tl.program_id(1)
+    table = pages + layer * page_stride
+    src = tl.load(table + tl.load(pairs + pair * 2))
+    dst = tl.load(table + tl.load(pairs + pair * 2 + 1))
+    base = storage + layer.to(tl.int64) * layer_stride
+    ix = tl.program_id(2) * 1024 + tl.arange(0, 1024)
+    tl.store(base + dst * 8192 + ix, tl.load(base + src * 8192 + ix))
 
 
 class Pool:
@@ -48,12 +43,17 @@ class Pool:
         self.state = self.buffers[0, :, :2 * slots].view(48, 2, slots)
         self.state[:, 0] = torch.arange(slots, device="cuda")
         self.state[:, 1].zero_()
-        # Physical page IDs never change when another tail slot is lent.
-        self.order = list(range(n, n + base_pages))
-        for i in reversed(range(1, slots)):
-            self.order.extend(range(i * UP, (i + 1) * UP))
-            start = slots * UP + i * DOWN
-            self.order.extend(range(start, start + DOWN))
+        # Each row is a permutation: the active prefix belongs to MoE,
+        # the suffix is a stack of physical slots on loan to KV.
+        self.physical = torch.empty((48, (slots + 3) // 4 * 4), device="cuda",
+                                    dtype=torch.int32)[:, :slots]
+        self.physical[:] = torch.arange(slots, device="cuda")
+        self.capacity = base_pages + (slots - 1) * PER_SLOT
+        ids = torch.arange(n, device="cuda", dtype=torch.int32)
+        self.slot_pages = torch.cat((ids[:slots * UP].view(slots, UP),
+                                     ids[slots * UP:].view(slots, DOWN)), 1)
+        self.page_map = torch.empty((48, self.capacity), device="cuda", dtype=torch.int32)
+        self.page_map[:, :base_pages] = torch.arange(n, n + base_pages, device="cuda")
         self.pages = None
         self.rows = []
         self.used = self.peak_pages = 0
@@ -61,8 +61,8 @@ class Pool:
     def weights(self, i):
         up, down = self.storage[i, :self.max_slots * PER_SLOT].split(
             [self.max_slots * UP, self.max_slots * DOWN])
-        return (up.view(torch.int32).view(-1, 128, 3072)[:self.slots],
-                down.view(torch.int32).view(-1, 48, 4096)[:self.slots])
+        return (up.view(torch.int32).view(-1, 128, 3072),
+                down.view(torch.int32).view(-1, 48, 4096))
 
     def begin(self, batch):
         if self.rows or torch.cuda.current_stream() != self.stream:
@@ -72,7 +72,7 @@ class Pool:
 
     def _shrink(self, states):
         # Keep MRU experts per layer. Empty slots lose first. With equal
-        # ages, retaining lower physical slots avoids unnecessary copies.
+        # ages, keep the same logical slot order as the original LRU policy.
         target = states.size(2)
         age = self.state[:, 1].masked_fill(self.state[:, 0] < 0, torch.iinfo(torch.int32).max)
         order = age.argsort(dim=1, stable=True)
@@ -84,13 +84,20 @@ class Pool:
         mapping = torch.arange(self.slots, device=states.device).repeat(48, 1)
         mapping.scatter_(1, dst, src)
         torch.gather(self.state, 2, mapping[:, None, :target].expand_as(states), out=states)
-        words = self.storage.view(torch.int32)
-        moves = torch.stack((src, dst), dim=2)
-        _move_tail[(48, count, PER_SLOT)](words, moves, target, self.max_slots, words.stride(0), UP)
+        # Reassign indices only. Keep prior loans intact, add the coldest
+        # victim first, and make exactly its W13/W2 pages available to KV.
+        mapping[:, target:] = order[:, target:]
+        slots = self.physical[:, :self.slots]
+        remap = slots.gather(1, mapping)
+        victims = remap[:, target:].flip(1)
+        start = self.base_pages + (self.max_slots - self.slots) * PER_SLOT
+        end = start + victims.size(1) * PER_SLOT
+        self.page_map[:, start:end] = self.slot_pages[victims.long()].flatten(1)
+        slots.copy_(remap)
 
     def _resize(self, pages):
-        if pages > len(self.order):
-            raise ValueError(f"KV requires {pages} pages, pool supports {len(self.order)}")
+        if pages > self.capacity:
+            raise ValueError(f"KV requires {pages} pages, pool supports {self.capacity}")
         missing = max(0, pages - self.base_pages)
         target = self.max_slots - (missing + PER_SLOT - 1) // PER_SLOT
         if target != self.slots:
@@ -105,10 +112,7 @@ class Pool:
             self.state = states
             self.slots = target
             for i, layer in enumerate(self.layers):
-                up, down = self.weights(i)
-                layer.w13 = up, layer.w13[1]
-                layer.w2 = down, layer.w2[1]
-                layer.cache = (*layer.cache[:2], states[i])
+                layer.cache = (*layer.cache[:2], states[i], self.physical[i, :target])
         self.used = pages
         self.peak_pages = max(self.peak_pages, pages)
 
@@ -123,12 +127,17 @@ class Pool:
             self.pages = None
             for row, count in zip(self.rows, counts):
                 end = next_page + count - len(row)
-                row.extend(self.order[next_page:end])
+                row.extend(range(next_page, end))
                 next_page = end
         if self.pages is None:
             width = max(counts)
             table = [r + [r[0]] * (width - len(r)) for r in self.rows]
-            self.pages = torch.tensor(table, dtype=torch.int32, device=self.storage.device)
+            # Each layer can donate a different slot. Keep its FA2 table
+            # contiguous and aligned even for an odd number of entries.
+            size = width * len(table)
+            ids = torch.tensor(table, device=self.storage.device).flatten()
+            ids = torch.nn.functional.pad(ids, (0, -size % 4))
+            self.pages = self.page_map.index_select(1, ids)[:, :size].view(48, -1, width)
         return self.pages
 
     def release(self, keep):
@@ -136,16 +145,22 @@ class Pool:
         # suffix. Copies and subsequent refills share one stream, no scratch KV.
         if len(set(keep)) != len(keep) or any(i < 0 or i >= len(self.rows) for i in keep):
             raise ValueError("Invalid live request indices")
-        rows = [self.rows[i] for i in keep]
+        rows = [self.rows[i].copy() for i in keep]
         live = {p for row in rows for p in row}
-        prefix = set(self.order[:len(live)])
+        prefix = set(range(len(live)))
         holes = iter(sorted(prefix - live))
+        moves = []
         for row in rows:
             for i, src in enumerate(row):
                 if src not in prefix:
                     dst = next(holes)
-                    self.storage[:, dst].copy_(self.storage[:, src])
+                    moves.append((src, dst))
                     row[i] = dst
-        self.rows = rows
+        if moves:
+            pairs = torch.tensor(moves, device=self.storage.device, dtype=torch.int32)
+            words = self.storage.view(torch.int32)
+            _compact_kv[(48, len(moves), 8)](words, self.page_map, pairs,
+                                             words.stride(0), self.page_map.stride(0))
         self._resize(len(live))
+        self.rows = rows
         self.pages = None

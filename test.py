@@ -100,13 +100,15 @@ class TestPool(unittest.TestCase):
         try:
             p.reserve([72 * 16, 16])
             self.assertEqual((p.used, p.slots), (73, 127))
-            self.assertEqual(p.storage[0, p.order[1]].data_ptr(), up[-1].data_ptr())
-            self.assertEqual(p.storage[0, p.order[49]].data_ptr(), down[-1].data_ptr())
-            p.storage[:, p.rows[1][0]].fill_(37)
+            loan = int(p.physical[0, 127])
+            self.assertEqual(p.storage[0, int(p.page_map[0, 1])].data_ptr(), up[loan].data_ptr())
+            self.assertEqual(p.storage[0, int(p.page_map[0, 49])].data_ptr(), down[loan].data_ptr())
+            layers = torch.arange(48, device="cuda")
+            p.storage[layers, p.page_map[:, p.rows[1][0]].long()] = 37
             p.reserve([73 * 16, 16])
-            self.assertTrue(all(l.w13[0].size(0) == l.w2[0].size(0) == 126 for l in p.layers))
+            self.assertTrue(all(l.cache[3].numel() == 126 for l in p.layers))
             with self.assertRaises(ValueError):
-                p.reserve([len(p.order) * 16, 16])
+                p.reserve([p.capacity * 16, 16])
             with self.assertRaises(ValueError):
                 p.reserve([16, 16])
             with self.assertRaises(ValueError):
@@ -114,7 +116,7 @@ class TestPool(unittest.TestCase):
             self.assertEqual((p.used, p.slots), (74, 126))
             p.release([1])
             self.assertEqual((p.used, p.slots), (1, 128))
-            self.assertTrue((p.storage[:, p.rows[0][0]] == 37).all())
+            self.assertTrue((p.storage[layers, p.page_map[:, p.rows[0][0]].long()] == 37).all())
             self.assertTrue((p.state[:, 0, -2:] == -1).all())
             for bank, scale in zip((layer.w13, layer.w2), scales):
                 self.assertTrue(scale.is_cuda and torch.equal(scale.view(torch.int16), bank[1].view(torch.int16)))
@@ -134,19 +136,36 @@ class TestPool(unittest.TestCase):
             p.state[i, 1, 64] = 10
             p.state[i, 0, 65] = -1
         before = p.state.cpu()
+        physical = p.physical.cpu()
         p.begin(2)
         try:
             p.reserve([16, 16])  # first use the empty slot
             p.reserve([16 * 145, 16])  # two more slots in one operation
             self.assertEqual(p.slots, 125)
             after = p.state.cpu()
+            current = p.physical.cpu()
+            page_map = p.page_map[:, 1:217].cpu()
             for i, layer in enumerate(p.layers):
                 expected = set(before[i, 0].tolist()) - {-1, int(before[i, 0, i]), int(before[i, 0, 64])}
                 self.assertEqual(set(after[i, 0].tolist()), expected)
+                # Each donor gives exactly its own 48 W13 + 24 W2 pages.
+                donors = physical[i, [65, i, 64]]
+                self.assertTrue(torch.equal(current[i, 125:].flip(0), donors))
+                self.assertTrue(torch.equal(page_map[i], p.slot_pages[donors.long()].flatten().cpu()))
+                old = dict(zip(before[i, 0].tolist(), physical[i].tolist()))
+                self.assertEqual(current[i, :125].tolist(), [old[e] for e in after[i, 0].tolist()])
                 for j in (i, 64, 65):
                     owner = int(after[i, 0, j])
                     for bank, cpu in zip((layer.w13, layer.w2), layer.cache[:2]):
-                        self.assertTrue(torch.equal(bank[0][j].cpu(), cpu[owner]))
+                        self.assertTrue(torch.equal(bank[0][old[owner]].cpu(), cpu[owner]))
+            # Force misses and multiple waves. No fill may write a borrowed byte.
+            layers = torch.arange(48, device="cuda")[:, None]
+            pages = p.page_map[:, 1:217].long()
+            p.storage[layers, pages] = 37
+            for layer in p.layers:
+                torch.ops.vmini.moe(x, gate.clone(), *layer.w13, *layer.w2, *layer.cache)
+            self.assertTrue((p.storage[layers, pages] == 37).all())
+            after = p.state.cpu()
             p.release([1])
             self.assertEqual(p.slots, 128)
             self.assertTrue((p.state[:, 0, 125:] == -1).all())

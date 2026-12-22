@@ -89,7 +89,7 @@ def load(path, slots, pool=None):
 
             w13, w2 = bank("gate", "up"), bank("down")
             if pool:
-                cache.append(pool.state[i])
+                cache.extend((pool.state[i], pool.physical[i]))
             elif cache:
                 state = torch.zeros((2, slots), dtype=torch.int32, device="cuda")
                 state[0] = torch.arange(slots, device="cuda")  # owners, then idle steps
