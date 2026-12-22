@@ -40,18 +40,21 @@ class Pool:
         self.state[:, 0, :slots] = torch.arange(slots, device="cuda")
         self.state[:, 1, :slots].zero_()
         self.units = self.state.new_full((LAYERS, self.pitch, 3), -1)
-        self.units[:, :slots] = torch.arange(n, device="cuda").view(LAYERS, 3, slots).transpose(1, 2)
+        # Preserve contiguous W13 loads initially. Reclaimed slots may use
+        # any three units and continue to use explicit unit addressing.
+        ids = torch.arange(n, device="cuda", dtype=torch.int32).view(LAYERS, 3 * slots)
+        self.units[:, :slots, :2] = ids[:, :2 * slots].view(LAYERS, slots, 2)
+        self.units[:, :slots, 2] = ids[:, 2 * slots:]
 
     @property
     def used(self):
         return len(self.pairs)
 
     def install(self, layer, down, weights):
-        # The two halves of a Marlin-packed W13 are intentionally separated.
         s = self.max_slots
         start = (3 * layer + (2 if down else 0)) * s
-        data = weights[:s].view(s, -1, UNIT_WORDS).transpose(0, 1)
-        self.arena.narrow(0, start, data.size(0) * s).view_as(data).copy_(data)
+        data = weights[:s].view(-1, UNIT_WORDS)
+        self.arena.narrow(0, start, data.size(0)).copy_(data)
 
     def layer(self, i):
         return self.units[i, :self.slots[i]], self.state[i], self.arena

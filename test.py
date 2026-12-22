@@ -80,6 +80,28 @@ class TestGreedy(unittest.TestCase):
         finally:
             p.release([])
 
+    @torch.inference_mode()
+    def test_marlin_tile_boundaries(self):
+        layer = self.model.layers[0]
+        ops = torch.ops.vmini
+        x = torch.randn(2049, 2048, device="cuda", dtype=torch.float16)
+        gate = torch.randn(2049, 128, device="cuda", dtype=torch.float16)
+        # Use the 16-row kernels as reference. Force non-adjacent W13 units
+        # and repeated slot reuse in each of the larger MoE launches.
+        ids = torch.arange(21, device="cuda", dtype=torch.int32).view(3, 7).T.contiguous()
+        state = ids.new_full((2, 7), -1)
+        arena = self.model.pool.arena.new_empty((21, self.model.pool.arena.size(1)))
+        def moe(a, g, bank):
+            return ops.moe(a, g, *layer.w13, *layer.w2, *bank)
+        ref = torch.cat([moe(a, g, self.model.pool.layer(0))
+                         for a, g in zip(x.split(511), gate.split(511))])
+        linear = torch.cat([ops.linear(a, *layer.qkv) for a in x.split(511)])
+        for n in (511, 512, 513, 2047, 2048, 2049):
+            y = moe(x[:n], gate[:n], (ids, state, arena))
+            qkv = ops.linear(x[:n], *layer.qkv)
+            self.assertTrue(torch.equal(y.view(torch.int16), ref[:n].view(torch.int16)), n)
+            self.assertTrue(torch.equal(qkv.view(torch.int16), linear[:n].view(torch.int16)), n)
+
     def test_invalid_input(self):
         for slots in (0, 129, True, 2.5):
             with self.assertRaises(ValueError):

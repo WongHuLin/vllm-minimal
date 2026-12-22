@@ -34,6 +34,17 @@ static const int4* mapped(const TorchTensor& host, int k, int n) {
     return static_cast<const int4*>(ptr);
 }
 
+template<int M, bool Flat>
+static auto expert_kernel() {
+    constexpr auto fp16 = vllm::kFloat16.id();
+    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false, Flat>;
+}
+
+template<int M>
+static auto expert_kernel(bool flat) {
+    return flat ? expert_kernel<M, true>() : expert_kernel<M, false>();
+}
+
 TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
                             const TorchTensor& cpu13, const TorchTensor& s13,
                             const TorchTensor& cpu2, const TorchTensor& s2,
@@ -60,6 +71,7 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     };
     auto weights = make(m, 8, ScalarType::Float);
     auto ids = make(m, 8, ScalarType::Int);
+    const int block_size = marlin_rows(m);
     const int capacity = n + experts * (block_size - 1);
     const int blocks = (capacity + block_size - 1) / block_size;
     const int work = n + experts * ((n + tile - 1) / tile);
@@ -74,14 +86,15 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
         ids.mutable_data_ptr<int>(), rows, m, 8, 0, 128, true, nullptr, 1.0, stream, nullptr);
     cuda_check(cudaGetLastError());
 
-    constexpr auto fp16 = vllm::kFloat16.id();
-    auto kernel = mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16,
-                                   128, 1, 8, 4, false, 4, 8, false>;
-    constexpr int smem = 16 * 16 + 4 * (16 * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
+    const int smem = block_size * 16 + 4 * (block_size * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
     auto bank = static_cast<int4*>(arena.mutable_data_ptr());
     const int num_units = arena.size(0), limit = std::min(experts, n);
     auto gemm = [&](const TorchTensor& a, const TorchTensor& s, TorchTensor& y,
                     int width, int k, const int4* host, bool down) {
+        // W2 is one unit. Only untouched W13 banks guarantee adjacent units.
+        const bool flat = direct || down;
+        auto kernel = block_size == 48 ? expert_kernel<3>(flat)
+                    : block_size == 32 ? expert_kernel<2>(flat) : expert_kernel<1>(flat);
         // Each slot contains two W13 unit IDs followed by one W2 unit ID.
         auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
         for (int first = 0; first < limit; first += slots) {
@@ -105,7 +118,7 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     auto routed = make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct));
+                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size));
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
     using Half = c10::Half;
     using Pair = vllm::PackedTypeConverter<Half>::Type;

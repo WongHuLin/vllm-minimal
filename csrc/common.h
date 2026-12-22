@@ -20,3 +20,9 @@ inline void check(const TorchTensor& t, const TorchTensor& x, ScalarType dtype,
 inline void cuda_check(cudaError_t err) {
     STD_TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
 }
+
+// SM86 INT4: reuse each weight tile across more rows in prefill.
+// Keep the K tile and the four-stage reduction order fixed for all sizes.
+inline int marlin_rows(int rows) {
+    return rows >= 2048 ? 48 : rows >= 512 ? 32 : 16;
+}
