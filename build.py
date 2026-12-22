@@ -57,8 +57,7 @@ def build(vllm, fa2, cutlass, out):
     cache = cache[:cache.index("void swap_blocks(")] + cache[cache.index("namespace vllm {"):]
     (out / "kv.cuh").write_text(cache)
 
-    units = [out / "repack.cu", CSRC / "bindings.cpp", CSRC / "dense.cu",
-             CSRC / "moe.cu", CSRC / "attention.cu"]
+    units = [out / "repack.cu", CSRC / "dense.cu", CSRC / "moe.cu", CSRC / "attention.cu"]
 
     def compile_one(unit):
         obj = out / (unit.stem + ".o")

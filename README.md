@@ -10,7 +10,7 @@
 - [vLLM FlashAttention](https://github.com/vllm-project/flash-attention/tree/b273a02621d3c94bc747df67204f591b67f38fae) 的 `csrc/flash_attn/src` 头文件目录。
 - [CUTLASS](https://github.com/NVIDIA/cutlass) 的 `include` 目录，实测版本 4.5.0。
 
-在仓库根目录运行。构建从固定版本的上游源码中选取需要的模板，只编译本模型使用的算子。升级后须重新编译 `ops.so`，旧版算子接口不兼容。
+在仓库根目录运行。构建从固定版本的上游源码中选取需要的模板，只编译本模型使用的算子。切换版本或升级后须重新编译 `ops.so`，不可跨版本复用。
 
 ```bash
 python build.py "$VLLM_SRC" "$FA2_SRC" "$CUTLASS_INCLUDE"
@@ -35,7 +35,7 @@ V2 默认使用动态池。`LLM(path)` 等同于 `LLM(path, gpu_expert_slots=128
 
 ## 计算分块
 
-A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 行分块，512 至 2,047 行使用 32 行分块，从 2,048 行开始使用 48 行分块。稠密投影和专家计算均保持 K 维归约顺序不变。修改分块后需重新构建 `ops.so`。
+A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 行分块，512 至 2,047 行使用 32 行分块，从 2,048 行开始使用 48 行分块。稠密投影和专家计算均保持 K 维归约顺序不变。
 
 ## 借还规则
 

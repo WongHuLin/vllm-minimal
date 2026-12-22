@@ -86,7 +86,7 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
         ids.mutable_data_ptr<int>(), rows, m, 8, 0, 128, true, nullptr, 1.0, stream, nullptr);
     cuda_check(cudaGetLastError());
 
-    const int smem = block_size * 16 + 4 * (block_size * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
+    const int smem = block_size * 16 + marlin_smem(block_size);
     auto bank = static_cast<int4*>(arena.mutable_data_ptr());
     const int num_units = arena.size(0), limit = std::min(experts, n);
     auto gemm = [&](const TorchTensor& a, const TorchTensor& s, TorchTensor& y,
@@ -133,4 +133,13 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
         m, 2048, 8 * 2048, 2048, nullptr, nullptr, 0, 0);
     cuda_check(cudaGetLastError());
     return y;
+}
+
+STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("moe(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
+          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct=False) -> Tensor");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
+    m.impl("moe", TORCH_BOX(&experts_forward));
 }

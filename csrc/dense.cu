@@ -23,7 +23,7 @@ TorchTensor linear(const TorchTensor& x, const TorchTensor& w, const TorchTensor
     auto y = torch::stable::empty({m, n}, ScalarType::Half, std::nullopt, x.device());
     const int rows = marlin_rows(m);
     auto kernel = rows == 48 ? dense_kernel<3>() : rows == 32 ? dense_kernel<2>() : dense_kernel<1>();
-    const int smem = 4 * (rows * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
+    const int smem = marlin_smem(rows);
     dim3 grid(n / 128, (m + rows - 1) / rows);
     kernel<<<grid, 128, smem, get_current_cuda_stream()>>>(
         static_cast<const int4*>(x.const_data_ptr()), static_cast<const int4*>(w.const_data_ptr()),
@@ -86,4 +86,19 @@ void rotary_embedding(const TorchTensor& pos, const TorchTensor& q,
         pos.const_data_ptr<int64_t>(), q.mutable_data_ptr<Half>(), k.mutable_data_ptr<Half>(),
         cache.const_data_ptr<Half>(), 128, 4096, 512, 128, 32, 4, 128, 0, false);
     cuda_check(cudaGetLastError());
+}
+
+STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("gptq_marlin_repack(Tensor w, SymInt k, SymInt n, int bits, bool a8) -> Tensor");
+    m.def("linear(Tensor x, Tensor w, Tensor scales) -> Tensor");
+    m.def("rms_norm(Tensor x, Tensor weight, float eps) -> Tensor");
+    m.def("fused_add_rms_norm(Tensor! x, Tensor! residual, Tensor weight, float eps) -> ()");
+    m.def("rotary_embedding(Tensor pos, Tensor! q, Tensor! k, Tensor cache) -> ()");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
+    m.impl("linear", TORCH_BOX(&linear));
+    m.impl("rms_norm", TORCH_BOX(&rms_norm));
+    m.impl("fused_add_rms_norm", TORCH_BOX(&fused_add_rms_norm));
+    m.impl("rotary_embedding", TORCH_BOX(&rotary_embedding));
 }

@@ -17,7 +17,7 @@ ops = torch.ops.vmini
 
 @triton.jit
 def _project(X, W, Y, M, N: tl.constexpr, K: tl.constexpr):
-    # Keep gate and vocabulary projections on the same reduction tree for all M.
+    # Keep the same reduction tree across batch sizes.
     m = tl.program_id(0) * 16 + tl.arange(0, 16)
     n = tl.program_id(1) * 64 + tl.arange(0, 64)
     k = tl.arange(0, 64)
@@ -63,8 +63,8 @@ class LLM:
     def _step(self, chunks, offsets, pages):
         sizes = list(map(len, chunks))
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
-        lengths = torch.tensor([i + n for i, n in zip(offsets, sizes)], dtype=torch.int32, device=self.device)
         positions = [range(off, off + n) for off, n in zip(offsets, sizes)]
+        lengths = torch.tensor([row.stop for row in positions], dtype=torch.int32, device=self.device)
         pos = torch.tensor(list(chain.from_iterable(positions)), device=self.device)
         stride = pages.size(-1) * 16
         write = [i * stride + p for i, row in enumerate(positions) for p in row]
@@ -82,7 +82,7 @@ class LLM:
             q = ops.rms_norm(q.view(-1, 32, 128), layer.q_norm, self.eps)
             k = ops.rms_norm(k.view(-1, 4, 128), layer.k_norm, self.eps)
             ops.rotary_embedding(pos, q, k, self.rope)
-            attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.cache, slots[i], starts, lengths, pages[i], max_q)
+            attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
             x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i),

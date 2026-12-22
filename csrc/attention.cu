@@ -87,3 +87,11 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
     cuda_check(cudaGetLastError());
     return y;
 }
+
+STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("attention(Tensor q, Tensor k, Tensor v, Tensor! kv, Tensor slots, Tensor starts, Tensor lengths, Tensor pages, int max_q) -> Tensor");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
+    m.impl("attention", TORCH_BOX(&attention));
+}

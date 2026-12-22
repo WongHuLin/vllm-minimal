@@ -22,7 +22,6 @@ class Pool:
         self.storage = torch.empty((n + 2 * base_pages, 2, HALF, 16, 4, 128),
                                    dtype=torch.float16, device="cuda")
         self.arena = self.storage.view(torch.int32).view(-1, UNIT_WORDS)
-        self.cache = self.storage
         self.layer_ids = torch.arange(LAYERS, device="cuda", dtype=torch.int32)[:, None]
         self.page_ids = self.layer_ids[:, :0]
         # A layer that ever lent a slot may contain holes or remapped IDs.
@@ -122,9 +121,10 @@ class Pool:
                 self._borrow((needed - self.free.numel() + 2) // 3)
             # Newly allocated pages of a request share a lifetime. Within
             # each 24-layer group, place its successive pages side by side.
-            spans = []
+            rows, spans = [], []
             for row, count in zip(self.rows, counts):
                 width = count - len(row)
+                rows.append(row + list(range(pos, pos + width)))
                 spans.extend([(pos, width)] * width)
                 pos += width
             pairs = torch.cat((self.pairs, self.free[:needed].view(-1, 2)))
@@ -135,12 +135,7 @@ class Pool:
             added = unit * (2 * HALF) + within % HALF
             self.page_ids = torch.cat((self.page_ids, added), dim=1)
             self.free = self.free[needed:]
-            pos = self.used
-            self.pairs = pairs
-            for row, count in zip(self.rows, counts):
-                end = pos + count - len(row)
-                row.extend(range(pos, end))
-                pos = end
+            self.rows, self.pairs = rows, pairs
             self.peak_pages = max(self.peak_pages, total)
             self.pages = None
         if self.pages is None:
@@ -157,7 +152,11 @@ class Pool:
         if len(set(keep)) != len(keep) or any(i < 0 or i >= len(self.rows) for i in keep):
             raise ValueError("Invalid live request indices")
         # Reorder only page IDs. Even an early EOS never relocates live KV.
-        live = [j for i in keep for j in self.rows[i]]
+        rows, live = [], []
+        for i in keep:
+            start = len(live)
+            live.extend(self.rows[i])
+            rows.append(list(range(start, len(live))))
         if live:
             dead = sorted(set(range(self.used)).difference(live))
             ids = torch.tensor(live + dead, device=self.storage.device)
@@ -171,9 +170,4 @@ class Pool:
         self.pairs = pairs[:len(live)]
         self.page_ids = page_ids
         self.pages = None
-        pos, rows = 0, []
-        for i in keep:
-            end = pos + len(self.rows[i])
-            rows.append(list(range(pos, end)))
-            pos = end
         self.rows = rows

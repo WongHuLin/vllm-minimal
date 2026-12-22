@@ -79,8 +79,6 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
         plan->active = total;
     }
     int rank = rank_key(key, e, experts);
-    __shared__ int used[experts];
-    used[rank] = size;
     int slot = order[rank % slots];
     int tag = slot * experts + e;
     plan->owner[e] = tag;
@@ -88,7 +86,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
     if (e < slots) state[pitch + e] = age;
     __syncthreads();
     // Only the last expert assigned to each slot remains cached.
-    if (size && (rank + slots >= experts || !used[rank + slots])) {
+    if (size && rank + slots >= total) {
         state[slot] = e;
         state[pitch + slot] = 0;
     }
