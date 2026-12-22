@@ -10,7 +10,7 @@
 - [vLLM FlashAttention](https://github.com/vllm-project/flash-attention/tree/b273a02621d3c94bc747df67204f591b67f38fae) 的 `csrc/flash_attn/src` 头文件目录。
 - [CUTLASS](https://github.com/NVIDIA/cutlass) 的 `include` 目录，实测版本 4.5.0。
 
-在仓库根目录执行，三个路径参数依次对应上述目录。
+在仓库根目录运行。构建从固定版本的上游源码中选取需要的模板，只编译本模型使用的算子。升级后须重新编译 `ops.so`，旧版算子接口不兼容。
 
 ```bash
 python build.py "$VLLM_SRC" "$FA2_SRC" "$CUTLASS_INCLUDE"
@@ -20,56 +20,31 @@ CUDA_VISIBLE_DEVICES=0 python test.py
 
 ## 推理
 
-权重目录需要 `config.json` 和单文件 `model.safetensors`。接口输入和返回都是按请求排列的 token ID 列表。例子使用可选的 tokenizers 包进行文本转换。
+权重目录需要 `config.json` 和单文件 `model.safetensors`。输入和输出均为按请求排列的 token ID 列表。输出只含新生成的 token，包括触发停止的 EOS。一次预填最多 16,384 个 token，同一实例在创建它的 CUDA 流上串行使用。
 
 ```python
 import os
-from tokenizers import Tokenizer
 from vmini import LLM
 
-path = os.environ["MODEL"]
-tok = Tokenizer.from_file(path + "/tokenizer.json")
-model = LLM(path)
-ids = tok.encode("The capital of France is", add_special_tokens=False).ids
-output = model.generate([ids], max_tokens=12)[0]
-print(tok.decode(output))
+model = LLM(os.environ["MODEL"], gpu_expert_slots=128, kv_base_pages=0)
+tokens = model.generate([[785, 6722, 315, 9625, 374]], max_tokens=12)
+print(tokens, model.pool.peak_pages)
 ```
 
-`max_tokens` 限制新增 token 数。返回值不含输入，遇到 EOS 时包含终止 token。默认所有专家驻留 GPU。一次预填总计最多 16384 个 token，默认 KV 按批内最长序列分配，每页 16 个位置，实际容量受可用显存限制。
+| 配置 | 行为 |
+|---|---|
+| `LLM(path)` | 全驻留，作为逐位对照 |
+| `LLM(path, gpu_expert_slots=96)` | 每层固定 96 个槽，KV 独立分配 |
+| `LLM(path, gpu_expert_slots=128, kv_base_pages=0)` | 初始每层 128 槽，按需借槽给 KV |
 
-## V1 固定容量专家卸载
+每层槽数上限为 1 到 128。固定卸载和动态池均只卸载 INT4 专家权重，CPU 锁页内存保存 13.5 GiB 打包权重，scale 常驻 GPU。缺失时按需回填，活跃专家超过槽数时分批计算。
 
-```python
-model = LLM(path, gpu_expert_slots=96)
-```
+## V3 动态池
 
-所有 48 层共用同一个容量配置，每层有独立的槽和替换状态。取值为 1 到 128 的整数，默认 128 等同 V0 全驻留。只卸载 INT4 专家权重，所有 scale 留在 GPU。
+指定 `kv_base_pages` 开启共享池。初始页数可为 0，每层仅一槽时须至少有一页。池容量为 `108 MiB × 每层槽数上限 + 1.5 MiB × 初始页数`，另需常驻参数、索引和工作区。
 
-小于 128 时，CPU 锁页内存保留全部专家的打包权重（有效数据 13.5 GiB）。GPU 每层初始缓存前 N 个专家。每层少一个槽，全模型共节省 108 MiB 的权重显存。加载期间有单层打包临时开销。
+- 一个单元为 768 KiB。一个专家的 W13 占两个单元，W2 占一个。两个单元组成一页 KV，分别服务前后 24 层，各保存 16 个 token。物理地址可以不连续。
+- KV 先用空闲单元，再从第 0 到第 47 层轮转借槽。层内先借空槽，再淘汰最久未用的专家。每层至少留一槽，各层槽数最多相差一。超出容量时在写入前抛出 ValueError 并归还借槽。
+- 请求结束时直接释放单元，每满三个逆序归还一槽。保留的专家和存活 KV 不搬移。批次结束后容量全部恢复，归还槽按需回填。
 
-每次前向先安排命中的专家，缺失权重由 GPU 从锁页内存读入空闲时间最长的槽。同一步内按逻辑槽号打破平局。活跃专家超过容量时按批次复用槽，W13 和 W2 分别按同一个计划执行。计算结果写回原路由位置。缓存跨调用保留，同一模型实例请在同一 CUDA 流上串行使用。升级后需重新编译 ops.so。
-
-## V3 层间轮转、层内 LRU 显存池
-
-```python
-model = LLM(path, gpu_expert_slots=128, kv_base_pages=0)
-tokens = model.generate(prompts, max_tokens=65)
-print(model.pool.peak_pages)  # 最近一次生成的 KV 峰值页数
-print(model.pool.slots)       # 48 层各自的可用槽数，生成结束后恢复至上限
-```
-
-指定 `kv_base_pages` 开启动态池。省略或传入 `None` 保留 V1 固定模式。动态模式下，`gpu_expert_slots` 是每层槽数上限，`kv_base_pages` 是初始 KV 页数。两者共同决定池的大小。初始页数可为 0，每层上限为 1 时至少需要 1 个初始页。旧 V3（`99df8ff`）升级后须重新编译 `ops.so`。
-
-- 一个单元为 768 KiB，可保存 24 层各 16 个 token 的 KV。一个完整逻辑页由两个任意单元组成，分别服务第 0–23 层与第 24–47 层。
-- 每个专家只占用三个单元。两个单元保存 Marlin 打包后 W13 的前半和后半，一个保存 W2。三个物理地址可以完全不连续。计算和缺失回填共用同一张单元表。全部 scale 始终按专家 ID 驻留在池外 GPU。
-- 容量固定为 `108 MiB × 每层槽数上限 + 1.5 MiB × 初始页数`，不含其他参数、索引和计算工作区。CPU 锁页内存保留完整 INT4 权重副本（有效数据 13.5 GiB）。
-
-KV 增长时先用空闲单元。需要借槽时，按第 0 层到第 47 层循环，每次从一层借一个槽。层内先借空槽，再选连续未使用步数最多的专家，并列时选较大的逻辑槽号。各层可用槽数最多相差 1，每层至少保留一个槽进行分批计算。
-
-请求结束时直接释放对应单元，每凑齐三个单元就逆序归还一个槽。保留的专家和存活 KV 的地址不变。归还槽标为空，下次按需从 CPU 回填。批次结束后所有借槽归还，下一批从第 0 层开始。容量不足时在写入前抛出 ValueError，并退出本轮生成。
-
-固定批次，请在创建模型的 CUDA 流上串行调用。`pool.units[layer, slot]` 为槽的三个物理单元号，`pool.pairs` 为当前各逻辑 KV 页的两个单元号，`pool.free` 为未分配单元号。
-
-## 确定性
-
-Marlin 每个输出块独立完成全 K 归约，MoE 按原路由位置稳定打包。门控和输出头使用固定分块的 Triton 投影，分页 FA2 使用单 split。测试覆盖固定参考 token、单请求与反序组批、拆分预填后的逐位 logits 和非法输入。参考用例来自同一检查点的 MoE Infer FP16 确定性路径。未验证跨 GPU 架构或跨工具链逐位一致。
+`model.pool.slots` 为各层可用槽数，`model.pool.peak_pages` 为最近一批的 KV 峰值页数。确定性验证范围为上述 A10 工具链，未验证跨架构一致性。

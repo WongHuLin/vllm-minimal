@@ -30,7 +30,7 @@ class Pool:
         self.borrowed = 0
         self.rows = []
         self.pages = None
-        self.used = self.peak_pages = 0
+        self.peak_pages = 0
 
         # Padded per-layer rows keep all native operands 16-byte aligned.
         self.pitch = (slots + 3) // 4 * 4
@@ -39,8 +39,10 @@ class Pool:
         self.state[:, 1, :slots].zero_()
         self.units = self.state.new_full((LAYERS, self.pitch, 3), -1)
         self.units[:, :slots] = torch.arange(n, device="cuda").view(LAYERS, 3, slots).transpose(1, 2)
-        self.up = self.units[:, :, :2].contiguous()
-        self.down = self.units[:, :, 2:].contiguous()
+
+    @property
+    def used(self):
+        return len(self.pairs)
 
     def install(self, layer, down, weights):
         # The two halves of a Marlin-packed W13 are intentionally separated.
@@ -48,7 +50,9 @@ class Pool:
         start = (3 * layer + (2 if down else 0)) * s
         data = weights[:s].view(s, -1, UNIT_WORDS).transpose(0, 1)
         self.arena.narrow(0, start, data.size(0) * s).view_as(data).copy_(data)
-        return (self.down if down else self.up)[layer, :s]
+        # Pack before slicing so even a single W2 index is 16-byte aligned.
+        ids = self.units[layer]
+        return (ids[:, 2:] if down else ids[:, :2]).contiguous()[:s]
 
     def begin(self, batch):
         if self.rows or torch.cuda.current_stream() != self.stream:
@@ -63,7 +67,6 @@ class Pool:
         up, down = units[:, :, :2].contiguous(), units[:, :, 2:].contiguous()
         views = [(up[i, :n], down[i, :n], state[i]) for i, n in enumerate(counts)]
         self.units, self.state, self.slots, self.borrowed = units, state, counts, borrowed
-        self.up, self.down = up, down
         for layer, (a, b, meta) in zip(self.layers, views):
             layer.w13 = a, layer.w13[1]
             layer.w2 = b, layer.w2[1]
@@ -112,18 +115,17 @@ class Pool:
         total = sum(counts)
         if total > self.capacity:
             raise ValueError(f"KV requires {total} pages, pool supports {self.capacity}")
-        if total > self.used:
-            needed = 2 * (total - self.used)
+        pos = self.used
+        if total > pos:
+            needed = 2 * (total - pos)
             if needed > self.free.numel():
                 self._borrow((needed - self.free.numel() + 2) // 3)
             self.pairs = torch.cat((self.pairs, self.free[:needed].view(-1, 2)))
             self.free = self.free[needed:]
-            pos = self.used
             for row, count in zip(self.rows, counts):
                 end = pos + count - len(row)
                 row.extend(range(pos, end))
                 pos = end
-            self.used = total
             self.peak_pages = max(self.peak_pages, total)
             self.pages = None
         if self.pages is None:
@@ -153,7 +155,6 @@ class Pool:
         free = torch.cat((self.free, pairs[len(live):].flatten()))
         self._give_back(free)
         self.pairs = pairs[:len(live)]
-        self.used = len(live)
         self.pages = None
         pos, rows = 0, []
         for i in keep:

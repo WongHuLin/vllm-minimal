@@ -80,10 +80,7 @@ def load(path, slots, pool=None):
                     # All experts may be evicted. Keep immutable packed weights
                     # in host memory, and keep all scales in expert ID order.
                     cache.append(torch.empty_like(w, device="cpu", pin_memory=True).copy_(w))
-                    if pool:
-                        w = pool.install(i, len(cache) == 2, w)
-                    else:
-                        w = w[:slots].clone()
+                    w = pool.install(i, parts == ("down",), w) if pool else w[:slots].clone()
                 return w, scales
 
             w13, w2 = bank("gate", "up"), bank("down")
