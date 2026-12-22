@@ -17,6 +17,11 @@ class TestGreedy(unittest.TestCase):
     def setUpClass(cls):
         cls.model = LLM(os.environ["MODEL"])
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.model
+        torch.cuda.empty_cache()
+
     def test_golden(self):
         actual = self.model.generate([FRANCE, MATH, CODE], 12)
         self.assertEqual(actual, [
@@ -78,6 +83,59 @@ class TestGreedy(unittest.TestCase):
         for prompts in ([], [[]], [[-1]], [[151936]]):
             with self.assertRaises(ValueError):
                 self.model.generate(prompts)
+
+
+class TestPool(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.model = LLM(os.environ["MODEL"], kv_base_pages=1)
+
+    @torch.inference_mode()
+    def test_physical_round_trip(self):
+        p = self.model.pool
+        layer = self.model.layers[0]
+        up, down = p.weights(0)
+        scales = [bank[1].clone() for bank in (layer.w13, layer.w2)]
+        p.begin(2)
+        try:
+            p.reserve([72 * 16, 16])
+            self.assertEqual((p.used, p.slots), (73, 127))
+            self.assertEqual(p.storage[0, p.order[1]].data_ptr(), up[-1].data_ptr())
+            self.assertEqual(p.storage[0, p.order[49]].data_ptr(), down[-1].data_ptr())
+            p.storage[:, p.rows[1][0]].fill_(37)
+            p.reserve([73 * 16, 16])
+            self.assertTrue(all(l.w13[0].size(0) == l.w2[0].size(0) == 126 for l in p.layers))
+            with self.assertRaises(ValueError):
+                p.reserve([len(p.order) * 16, 16])
+            with self.assertRaises(ValueError):
+                p.reserve([16, 16])
+            with self.assertRaises(ValueError):
+                p.release([1, 1])
+            self.assertEqual((p.used, p.slots), (74, 126))
+            p.release([1])
+            self.assertEqual((p.used, p.slots), (1, 128))
+            self.assertTrue((p.storage[:, p.rows[0][0]] == 37).all())
+            self.assertTrue((p.state[:, 0, -2:] == -1).all())
+            for bank, scale in zip((layer.w13, layer.w2), scales):
+                self.assertTrue(scale.is_cuda and torch.equal(scale.view(torch.int16), bank[1].view(torch.int16)))
+        finally:
+            p.release([])
+
+    def test_early_stop_and_reuse(self):
+        m = self.model
+        long = FRANCE * 240
+        stop = m.generate([long], 1)[0][0]
+        original = m.stop
+        try:
+            m.stop = {stop}
+            other = MATH if stop != 220 else CODE
+            expected = m.generate([other], 12)[0]
+            self.assertGreater(len(expected), 1)
+            self.assertEqual(m.generate([long, other], 12), [[stop], expected])
+            self.assertEqual((m.pool.peak_pages, m.pool.used, m.pool.slots), (76, 0, 128))
+            self.assertEqual(m.generate([other], 12), [expected])
+        finally:
+            m.stop = original
 
 
 if __name__ == "__main__":

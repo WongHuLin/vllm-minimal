@@ -3,6 +3,7 @@
 #include "flash.h"
 #include "flash_fwd_kernel.h"
 #include "common.h"
+#include <torch/csrc/stable/ops.h>
 
 using Traits = Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::half_t>;
 using Params = flash::Flash_fwd_params;
@@ -15,9 +16,14 @@ TorchTensor attention(TorchTensor& q, TorchTensor& kv, TorchTensor& starts, Torc
     const int batch = lengths.size(0), rows = q.size(0), blocks = kv.size(1);
     const int stride = pages.size(1);
     STD_TORCH_CHECK(batch > 0 && batch <= rows && max_q > 0 && max_q <= rows &&
-                    stride > 0 && blocks >= stride * batch, "Invalid attention layout");
+                    stride > 0 && blocks >= stride, "Invalid attention layout");
     check(q, q, ScalarType::Half, {rows, 32, 128});
-    check(kv, q, ScalarType::Half, {2, blocks, 16, 4, 128});
+    // The pool stores K and V together in each page. FA2 already uses
+    // kv.stride(0/1) below for both the V pointer and the page stride.
+    if (kv.is_contiguous())
+        check(kv, q, ScalarType::Half, {2, blocks, 16, 4, 128});
+    else
+        check(torch::stable::transpose(kv, 0, 1), q, ScalarType::Half, {blocks, 2, 16, 4, 128});
     check(pages, q, ScalarType::Int, {batch, stride});
     check(starts, q, ScalarType::Int, {batch + 1});
     check(lengths, q, ScalarType::Int, {batch});

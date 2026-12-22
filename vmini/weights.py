@@ -57,7 +57,7 @@ def pack(get, *names):
     return torch.ops.vmini.gptq_marlin_repack(w, w.size(0) * 8, w.size(1), 4, False), s
 
 
-def load(path, slots):
+def load(path, slots, pool=None):
     with safe_open(path / "model.safetensors", framework="pt", device="cpu") as f:
         def fp16(key, *shape):
             t = f.get_tensor(key + ".weight")
@@ -71,20 +71,26 @@ def load(path, slots):
             mlp = prefix + "mlp."
 
             cache = []
+            banks = pool.weights(i) if pool else None
 
             def bank(*parts):
                 rows = [pack(f.get_tensor, *(f"{mlp}experts.{e}.{p}_proj" for p in parts))
                         for e in range(128)]
                 w, scales = (torch.stack(column) for column in zip(*rows))
-                if slots < 128:
+                if pool or slots < 128:
                     # All experts may be evicted. Keep immutable packed weights
                     # in host memory, and keep all scales in expert ID order.
                     cache.append(torch.empty_like(w, device="cpu", pin_memory=True).copy_(w))
-                    w = w[:slots].clone()
+                    if pool:
+                        w = banks[len(cache) - 1].copy_(w[:slots])
+                    else:
+                        w = w[:slots].clone()
                 return w, scales
 
             w13, w2 = bank("gate", "up"), bank("down")
-            if cache:
+            if pool:
+                cache.append(pool.state[i])
+            elif cache:
                 state = torch.zeros((2, slots), dtype=torch.int32, device="cuda")
                 state[0] = torch.arange(slots, device="cuda")  # owners, then idle steps
                 cache.append(state)

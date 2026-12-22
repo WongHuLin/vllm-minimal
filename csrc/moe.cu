@@ -36,7 +36,7 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     check(x, x, ScalarType::Half, {m, 2048});
     check(logits, x, ScalarType::Half, {m, 128});
     const int slots = w13.size(0);
-    STD_TORCH_CHECK(slots > 0 && slots <= experts && state.has_value() == (slots < experts)
+    STD_TORCH_CHECK(slots > 0 && slots <= experts && (slots == experts || state.has_value())
                     && cpu13.has_value() == state.has_value() && cpu2.has_value() == state.has_value(),
                     "Invalid expert cache");
     if (state) check(*state, x, ScalarType::Int, {2, slots});

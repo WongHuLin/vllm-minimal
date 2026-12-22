@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .pool import Pool
 from .weights import check_config, load
 
 ops = torch.ops.vmini
@@ -38,7 +39,7 @@ def project(x, weight):
 
 class LLM:
     @torch.inference_mode()
-    def __init__(self, path, gpu_expert_slots=128):
+    def __init__(self, path, gpu_expert_slots=128, *, kv_base_pages=None):
         if type(gpu_expert_slots) is not int or not 1 <= gpu_expert_slots <= 128:
             raise ValueError("gpu_expert_slots must be an integer in [1, 128]")
         path = Path(path)
@@ -47,7 +48,10 @@ class LLM:
         if torch.cuda.get_device_capability() != (8, 6):
             raise ValueError("This build requires SM86")
         torch.ops.load_library(str(Path(__file__).with_name("ops.so")))
-        self.embedding, self.layers, self.norm, self.head = load(path, gpu_expert_slots)
+        self.pool = None if kv_base_pages is None else Pool(gpu_expert_slots, kv_base_pages)
+        self.embedding, self.layers, self.norm, self.head = load(path, gpu_expert_slots, self.pool)
+        if self.pool:
+            self.pool.layers = self.layers
         self.device = self.embedding.device
         self.eps = cfg["rms_norm_eps"]
         self.context = cfg["max_position_embeddings"]
@@ -69,8 +73,13 @@ class LLM:
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
         lengths = torch.tensor([i + n for i, n in zip(offsets, sizes)], dtype=torch.int32, device=self.device)
         pos = torch.tensor([p for i, n in zip(offsets, sizes) for p in range(i, i+n)], device=self.device)
-        slots = torch.tensor([i * pages.size(1) * 16 + p for i, (off, n) in
-                              enumerate(zip(offsets, sizes)) for p in range(off, off+n)], device=self.device)
+        if self.pool and cache is self.pool.cache:
+            write = [row[p // 16] * 16 + p % 16 for row, off, n in zip(self.pool.rows, offsets, sizes)
+                     for p in range(off, off + n)]
+        else:
+            write = [i * pages.size(1) * 16 + p for i, (off, n) in
+                     enumerate(zip(offsets, sizes)) for p in range(off, off + n)]
+        slots = torch.tensor(write, device=self.device)
         ids = torch.tensor(list(chain.from_iterable(chunks)), device=self.device)
         residual = self.embedding[ids]
         x = self._norm(residual, self.layers[0].input_norm)
@@ -101,20 +110,39 @@ class LLM:
         if capacity > self.context or sum(map(len, prompts)) > 16384:
             raise ValueError("Context or prefill batch too long")
         batch = len(prompts)
-        blocks = batch * ((capacity + 15) // 16)
-        pages = torch.arange(blocks, device=self.device, dtype=torch.int32).view(batch, -1)
-        cache = self.embedding.new_empty((48, 2, blocks, 16, 4, 128))
-        offsets = [0] * batch
-        result = [[] for _ in prompts]
-        chunks = prompts
-        for _ in range(max_tokens):
-            logits = self._step(chunks, offsets, pages, cache)
-            tokens = logits.argmax(-1).tolist()
-            for i, token in enumerate(tokens):
-                offsets[i] += len(chunks[i])
-                if not result[i] or result[i][-1] not in self.stop:
-                    result[i].append(token)
-            if all(row[-1] in self.stop for row in result):
-                break
-            chunks = [[t] for t in tokens]
-        return result
+        pool = self.pool
+        if pool:
+            pool.begin(batch)
+            cache = pool.cache
+        else:
+            blocks = batch * ((capacity + 15) // 16)
+            pages = torch.arange(blocks, device=self.device, dtype=torch.int32).view(batch, -1)
+            cache = self.embedding.new_empty((48, 2, blocks, 16, 4, 128))
+        try:
+            active = list(range(batch))
+            offsets = [0] * batch
+            result = [[] for _ in prompts]
+            chunks = prompts
+            for step in range(max_tokens):
+                lengths = [off + len(row) for off, row in zip(offsets, chunks)]
+                if pool:
+                    pages = pool.reserve(lengths)
+                logits = self._step(chunks, offsets, pages, cache)
+                tokens = logits.argmax(-1).tolist()
+                for i, token in zip(active, tokens):
+                    if not result[i] or result[i][-1] not in self.stop:
+                        result[i].append(token)
+                if step + 1 == max_tokens or all(row[-1] in self.stop for row in result):
+                    break
+                if pool and any(t in self.stop for t in tokens):
+                    keep = [j for j, t in enumerate(tokens) if t not in self.stop]
+                    pool.release(keep)
+                    active = [active[j] for j in keep]
+                    lengths = [lengths[j] for j in keep]
+                    tokens = [tokens[j] for j in keep]
+                offsets = lengths
+                chunks = [[t] for t in tokens]
+            return result
+        finally:
+            if pool:
+                pool.release([])

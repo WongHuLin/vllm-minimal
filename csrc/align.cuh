@@ -64,10 +64,11 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan) {
     resident[e] = -1;
     __syncthreads();
     int id = e < slots ? state[e] : 0;
-    if (e < slots) resident[id] = e;
+    // A returned KV slot has no valid weights until its first fill.
+    if (e < slots && id >= 0) resident[id] = e;
     __syncthreads();
     int age = e < slots ? min(state[slots + e] + 1, 1000000000) : 0;
-    key[e] = active[id] ? -1000000001 : -age;
+    key[e] = id < 0 ? -1000000001 : active[id] ? -1000000002 : -age;
     __syncthreads();
     if (e < slots) order[rank_key(key, e, slots)] = e;
     __syncthreads();
