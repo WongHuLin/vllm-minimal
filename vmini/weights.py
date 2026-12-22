@@ -38,8 +38,7 @@ class Layer:
 
 
 def pack(get, *names):
-    weights, scales = [], []
-    for name in names:
+    def read(name):
         w, s = get(name + ".qweight"), get(name + ".scales")
         z, g = get(name + ".qzeros"), get(name + ".g_idx")
         k, n = w.shape[0] * 8, w.shape[1]
@@ -48,10 +47,11 @@ def pack(get, *names):
                 or not torch.all(z == 0x77777777) or g.dtype != torch.int32
                 or not torch.equal(g, torch.arange(k, dtype=torch.int32) // 128)):
             raise ValueError(f"Invalid GPTQ layout for {name}")
-        weights.append(w)
-        scales.append(s)
-    w = torch.cat(weights, dim=1).cuda()
-    s = torch.cat(scales, dim=1).cuda()
+        return w, s
+
+    weights, scales = zip(*(read(name) for name in names))
+    w = (weights[0] if len(names) == 1 else torch.cat(weights, dim=1)).cuda()
+    s = (scales[0] if len(names) == 1 else torch.cat(scales, dim=1)).cuda()
     # vLLM Marlin scale permutation transposes each contiguous 8x8 group.
     s = s.view(-1, 8, 8).transpose(1, 2).reshape_as(s)
     return torch.ops.vmini.gptq_marlin_repack(w, w.size(0) * 8, w.size(1), 4, False), s
@@ -70,24 +70,22 @@ def load(path, slots):
             attn = prefix + "self_attn."
             mlp = prefix + "mlp."
 
-            cache = []
-
             def bank(*parts):
                 rows = [pack(f.get_tensor, *(f"{mlp}experts.{e}.{p}_proj" for p in parts))
                         for e in range(128)]
                 w, scales = (torch.stack(column) for column in zip(*rows))
-                if slots < 128:
-                    # All experts may be evicted. Keep immutable packed weights
-                    # in host memory, and keep all scales in expert ID order.
-                    cache.append(torch.empty_like(w, device="cpu", pin_memory=True).copy_(w))
-                    w = w[:slots].clone()
-                return w, scales
+                if slots == 128:
+                    return (w, scales), None
+                host = torch.empty_like(w, device="cpu", pin_memory=True).copy_(w)
+                return (w[:slots].clone(), scales), host
 
-            w13, w2 = bank("gate", "up"), bank("down")
-            if cache:
+            w13, cpu13 = bank("gate", "up")
+            w2, cpu2 = bank("down")
+            cache = ()
+            if slots < 128:
                 state = torch.zeros((2, slots), dtype=torch.int32, device="cuda")
                 state[0] = torch.arange(slots, device="cuda")  # owners, then idle steps
-                cache.append(state)
+                cache = (cpu13, cpu2, state)
 
             return Layer(
                 fp16(prefix + "input_layernorm", 2048),
@@ -95,7 +93,7 @@ def load(path, slots):
                 fp16(attn + "q_norm", 128), fp16(attn + "k_norm", 128),
                 pack(f.get_tensor, attn + "o_proj"),
                 fp16(prefix + "post_attention_layernorm", 2048),
-                fp16(mlp + "gate", 128, 2048), w13, w2, tuple(cache),
+                fp16(mlp + "gate", 128, 2048), w13, w2, cache,
             )
 
         return (fp16("model.embed_tokens", 151936, 2048), [layer(i) for i in range(48)],
