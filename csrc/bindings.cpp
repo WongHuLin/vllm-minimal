@@ -8,14 +8,14 @@ void rotary_embedding(const Tensor&, const Tensor&, const Tensor&, const Tensor&
 Tensor attention(Tensor&, Tensor&, Tensor&, Tensor&, Tensor&, Tensor&, Tensor&, Tensor&, int64_t);
 Tensor linear(const Tensor&, const Tensor&, const Tensor&);
 Tensor experts_forward(const Tensor&, Tensor&, const Tensor&, const Tensor&, const Tensor&, const Tensor&,
-                       const Tensor&, const Tensor&, const Tensor&);
+                       const Tensor&, const Tensor&, const Tensor&, bool);
 
 STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
     m.def("gptq_marlin_repack(Tensor w, SymInt k, SymInt n, int bits, bool a8) -> Tensor");
     m.def("attention(Tensor q, Tensor k, Tensor v, Tensor! kv, Tensor slots, Tensor starts, Tensor lengths, Tensor pages, int max_q) -> Tensor");
     m.def("linear(Tensor x, Tensor w, Tensor scales) -> Tensor");
     m.def("moe(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
-          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena) -> Tensor");
+          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct=False) -> Tensor");
     m.def("rms_norm(Tensor x, Tensor weight, float eps) -> Tensor");
     m.def("fused_add_rms_norm(Tensor! x, Tensor! residual, Tensor weight, float eps) -> ()");
     m.def("rotary_embedding(Tensor pos, Tensor! q, Tensor! k, Tensor cache) -> ()");

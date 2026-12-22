@@ -85,7 +85,8 @@ class LLM:
             attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.cache, slots[i], starts, lengths, pages[i], max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i))
+            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i),
+                        i >= self.pool.first_direct)
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
         return project(x.index_select(0, starts[1:] - 1), self.head)
 

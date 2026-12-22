@@ -43,6 +43,7 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
 // One entry per logical expert, with wave boundaries in padded row units.
 struct Plan {
     int begin[experts + 1], owner[experts], load[experts];
+    int hits, active;
 };
 
 __device__ int rank_key(const int* keys, int i, int count) {
@@ -61,7 +62,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
     int e = threadIdx.x;
     active[e] = size != 0;
     resident[e] = -1;
-    __syncthreads();
+    int total = __syncthreads_count(size != 0);
     int id = e < slots ? state[e] : 0;
     // A returned KV slot has no valid weights until its first fill.
     if (e < slots && id >= 0) resident[id] = e;
@@ -73,14 +74,18 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
     __syncthreads();
     int hit = resident[e];
     key[e] = !size ? 2 * experts : hit >= 0 ? hit : experts + e;
-    __syncthreads();
+    int hits = __syncthreads_count(size && hit >= 0);
+    if (!e) {
+        plan->hits = hits;
+        plan->active = total;
+    }
     int rank = rank_key(key, e, experts);
     __shared__ int used[experts];
     used[rank] = size;
     int slot = order[rank % slots];
     int tag = slot * experts + e;
     plan->owner[e] = tag;
-    plan->load[rank] = size && hit < 0 ? tag : -1;
+    plan->load[rank] = tag;
     if (e < slots) state[pitch + e] = age;
     __syncthreads();
     // Only the last expert assigned to each slot remains cached.
@@ -93,7 +98,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
 
 // Counts become absolute starting positions for each (tile, expert).
 __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state,
-                             int pitch) {
+                             int pitch, bool direct) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -105,7 +110,15 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
     }
     int e = threadIdx.x;
     int size = (total + block_size - 1) / block_size * block_size;
-    int rank = plan_slots(size, slots, state, plan, pitch);
+    int rank = e;
+    if (direct) {
+        // Identity residency still needs the ages for a later KV loan.
+        assert(state[e] == e);
+        state[pitch + e] = size ? 0 : min(state[pitch + e] + 1, 1000000000);
+        plan->owner[e] = e * (experts + 1);
+    } else {
+        rank = plan_slots(size, slots, state, plan, pitch);
+    }
     __shared__ int offsets[experts];
     offsets[rank] = size;
     __syncthreads();
@@ -134,12 +147,12 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
                        Plan* plan, int* work, int slots, int* state,
-                       int pitch) {
+                       int pitch, bool direct) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, plan);
     return cudaGetLastError();
 }

@@ -95,6 +95,26 @@ class TestPool(unittest.TestCase):
         cls.model = LLM(os.environ["MODEL"], kv_base_pages=1)
 
     @torch.inference_mode()
+    def test_00_resident_ages_and_returned_holes(self):
+        p = self.model.pool
+        self.assertEqual(p.first_direct, 0)
+        p.begin(1)
+        try:
+            layer = self.model.layers[0]
+            x = torch.zeros(1, 2048, dtype=torch.float16, device="cuda")
+            gate = torch.arange(128, dtype=torch.float16, device="cuda").view(1, -1)
+            torch.ops.vmini.moe(x, gate, *layer.w13, *layer.w2, *p.layer(0), True)
+            self.assertTrue((p.state[0, 1, 120:] == 0).all())
+            self.assertTrue((p.state[0, 1, :120] == 1).all())
+            p.reserve([17])
+            self.assertEqual(p.first_direct, 1)
+            self.assertNotIn(119, p.state[0, 0].tolist())
+        finally:
+            p.release([])
+        self.assertEqual(p.first_direct, 1)
+        self.assertEqual(p.state[0, 0, -1].item(), -1)
+
+    @torch.inference_mode()
     def test_round_robin_lru_and_reuse(self):
         p = self.model.pool
         gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
@@ -135,6 +155,28 @@ class TestPool(unittest.TestCase):
             all_units = torch.cat((p.units[p.state[:, 0] != -2].flatten(), keep.flatten(), p.free))
             self.assertEqual(all_units.unique().numel(), len(p.storage))
             self.assertEqual(all_units.numel(), len(p.storage))
+        finally:
+            p.release([])
+
+    @torch.inference_mode()
+    def test_page_locality_and_partial_release(self):
+        p = self.model.pool
+        p.begin(3)
+        try:
+            table = p.reserve([32 * 16, 25 * 16, 5 * 16])
+            for i, width in enumerate((32, 25, 5)):
+                # One page per layer and position. K and V share a unit,
+                # and a request exclusively owns all the units it addresses.
+                ids = table[:, i, :width].flatten()
+                self.assertTrue((ids % 48 < 24).all())
+                self.assertEqual(ids.unique().numel(), 48 * width)
+                units = p.pairs[p.rows[i]].flatten().sort().values
+                self.assertTrue(torch.equal((ids // 48).unique(), units))
+            self.assertTrue((table[0, 0, 1:24] - table[0, 0, :23] == 1).all())
+            p.release([1, 2])
+            grown = p.reserve([26 * 16, 5 * 16])
+            self.assertTrue(torch.equal(table[:, 1, :25], grown[:, 0, :25]))
+            self.assertTrue(torch.equal(table[:, 2, :5], grown[:, 1, :5]))
         finally:
             p.release([])
 

@@ -16,14 +16,14 @@ __global__ void paged_attention(__grid_constant__ const Params params) {
 TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTensor& kv,
                       TorchTensor& slots, TorchTensor& starts, TorchTensor& lengths,
                       TorchTensor& pages, int64_t max_q) {
-    const int batch = lengths.size(0), rows = q.size(0), blocks = kv.size(1);
+    const int batch = lengths.size(0), rows = q.size(0), blocks = kv.size(0) * 48;
     const int stride = pages.size(1);
     STD_TORCH_CHECK(batch > 0 && batch <= rows && max_q > 0 && max_q <= rows &&
                     stride > 0 && blocks >= stride, "Invalid attention layout");
     check(q, q, ScalarType::Half, {rows, 32, 128});
-    // The pool stores K and V together in each page. FA2 already uses
-    // kv.stride(0/1) below for both the V pointer and the page stride.
-    check(torch::stable::transpose(kv, 0, 1), q, ScalarType::Half, {blocks, 2, 16, 4, 128});
+    // Each 768 KiB unit contains 24 consecutive K pages followed by V.
+    // Block IDs are in 16 KiB strides and address only the K half.
+    check(kv, q, ScalarType::Half, {kv.size(0), 2, 24, 16, 4, 128});
     check(pages, q, ScalarType::Int, {batch, stride});
     check(starts, q, ScalarType::Int, {batch + 1});
     check(lengths, q, ScalarType::Int, {batch});
@@ -41,10 +41,10 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
     p.q_ptr = q.mutable_data_ptr();
     p.o_ptr = y.mutable_data_ptr();
     p.k_ptr = kv.mutable_data_ptr();
-    p.v_ptr = static_cast<char*>(p.k_ptr) + kv.stride(0) * sizeof(half);
+    p.v_ptr = static_cast<char*>(p.k_ptr) + kv.stride(1) * sizeof(half);
     p.q_row_stride = p.o_row_stride = 32 * 128;
     p.k_row_stride = p.v_row_stride = 4 * 128;
-    p.k_batch_stride = p.v_batch_stride = kv.stride(1);
+    p.k_batch_stride = p.v_batch_stride = kv.stride(2);
     p.q_head_stride = p.k_head_stride = p.v_head_stride = p.o_head_stride = 128;
     p.b = batch;
     p.h = 32;
@@ -78,7 +78,7 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
         <<<rows, 512, 0, get_current_cuda_stream()>>>(
             static_cast<const uint16_t*>(k.const_data_ptr()), static_cast<const uint16_t*>(v.const_data_ptr()),
             static_cast<uint16_t*>(p.k_ptr), static_cast<uint16_t*>(p.v_ptr), slots.const_data_ptr<int64_t>(),
-            kv.stride(1), kv.stride(2), kv.stride(3), k.stride(0), v.stride(0), 4, 128, 16, nullptr, nullptr, 0);
+            kv.stride(2), kv.stride(3), kv.stride(4), k.stride(0), v.stride(0), 4, 128, 16, nullptr, nullptr, 0);
     cuda_check(cudaGetLastError());
     cuda_check(cudaFuncSetAttribute(paged_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     Traits::kSmemSize));

@@ -19,11 +19,14 @@ class Pool:
         self.base_pages = base_pages
         self.capacity = base_pages + LAYERS * (slots - 1) * 3 // 2
         n = LAYERS * slots * 3
-        self.storage = torch.empty((n + 2 * base_pages, HALF, 2, 16, 4, 128),
+        self.storage = torch.empty((n + 2 * base_pages, 2, HALF, 16, 4, 128),
                                    dtype=torch.float16, device="cuda")
         self.arena = self.storage.view(torch.int32).view(-1, UNIT_WORDS)
-        # Every layer addresses the same arena through its own FA2 page IDs.
-        self.cache = self.storage.flatten(0, 1).transpose(0, 1)
+        self.cache = self.storage
+        self.layer_ids = torch.arange(LAYERS, device="cuda", dtype=torch.int32)[:, None]
+        self.page_ids = self.layer_ids[:, :0]
+        # A layer that ever lent a slot may contain holes or remapped IDs.
+        self.first_direct = 0 if slots == 128 else LAYERS
         self.free = torch.arange(n, len(self.storage), device="cuda", dtype=torch.int32)
         self.pairs = self.free[:0].view(0, 2)
         self.borrowed = 0
@@ -64,6 +67,7 @@ class Pool:
         rounds, extra = divmod(borrowed, LAYERS)
         counts = [self.max_slots - rounds - (i < extra) for i in range(LAYERS)]
         self.units, self.state, self.slots, self.borrowed = units, state, counts, borrowed
+        self.first_direct = max(self.first_direct, min(borrowed, LAYERS))
 
     def _borrow(self, count):
         # In each layer take empty slots first, then the oldest. Break ties
@@ -113,8 +117,23 @@ class Pool:
             needed = 2 * (total - pos)
             if needed > self.free.numel():
                 self._borrow((needed - self.free.numel() + 2) // 3)
-            self.pairs = torch.cat((self.pairs, self.free[:needed].view(-1, 2)))
+            # Newly allocated pages of a request share a lifetime. Within
+            # each 24-layer group, place its successive pages side by side.
+            spans = []
+            for row, count in zip(self.rows, counts):
+                width = count - len(row)
+                spans.extend([(pos, width)] * width)
+                pos += width
+            pairs = torch.cat((self.pairs, self.free[:needed].view(-1, 2)))
+            start, width = torch.tensor(spans, dtype=torch.int32, device=pairs.device).unbind(1)
+            index = torch.arange(self.used, total, device=pairs.device, dtype=torch.int32)
+            within = (self.layer_ids % HALF) * width + (index - start)
+            unit = pairs[start + within // HALF, self.layer_ids // HALF]
+            added = unit * (2 * HALF) + within % HALF
+            self.page_ids = torch.cat((self.page_ids, added), dim=1)
             self.free = self.free[needed:]
+            pos = self.used
+            self.pairs = pairs
             for row, count in zip(self.rows, counts):
                 end = pos + count - len(row)
                 row.extend(range(pos, end))
@@ -127,11 +146,8 @@ class Pool:
             size = width * len(table)
             ids = torch.tensor(table, device=self.storage.device).flatten()
             ids = torch.nn.functional.pad(ids, (0, -size % 4))
-            # Each unit supplies 24 consecutive layer pages; retain aligned rows.
-            units = self.pairs.index_select(0, ids).T
-            offset = torch.arange(HALF, dtype=torch.int32, device=ids.device)
-            pages = units[:, None, :] * HALF + offset[None, :, None]
-            self.pages = pages.reshape(LAYERS, -1)[:, :size].view(LAYERS, -1, width)
+            pages = self.page_ids.index_select(1, ids)
+            self.pages = pages[:, :size].view(LAYERS, -1, width)
         return self.pages
 
     def release(self, keep):
@@ -143,11 +159,14 @@ class Pool:
             dead = sorted(set(range(self.used)).difference(live))
             ids = torch.tensor(live + dead, device=self.storage.device)
             pairs = self.pairs.index_select(0, ids)
+            page_ids = self.page_ids.index_select(1, ids[:len(live)])
         else:
             pairs = self.pairs
+            page_ids = self.layer_ids[:, :0]
         free = torch.cat((self.free, pairs[len(live):].flatten()))
         self._give_back(free)
         self.pairs = pairs[:len(live)]
+        self.page_ids = page_ids
         self.pages = None
         pos, rows = 0, []
         for i in keep:

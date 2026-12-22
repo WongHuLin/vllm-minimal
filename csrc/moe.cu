@@ -9,17 +9,20 @@
 #include "silu.cuh"
 
 // Each missing expert is read once per matrix, even for a long prefill.
-__global__ void fill_slots(const int4* host, int4* cache, const int* load, int stride,
-                           const int* units, int num_units) {
-    int tag = load[blockIdx.y];
-    if (tag < 0) return;
-    host += (tag % experts) * stride;
-    // A unit holds 768 KiB of packed data, not a gate/up projection.
-    constexpr int unit = 49152;  // int4 vectors
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += gridDim.x * blockDim.x) {
-        int id = units[3 * (tag / experts) + i / unit];
-        assert(static_cast<unsigned>(id) < num_units);
-        cache[id * unit + i % unit] = host[i];
+__global__ void fill_slots(const int4* host, int4* cache, const Plan* plan, int first, int last,
+                           int stride, const int* units, int num_units) {
+    // Hits precede all misses in the plan. Bound the grid even when the
+    // wave contains many experts, and stripe only actual misses over it.
+    constexpr int unit = 49152;  // int4 vectors per 768 KiB
+    const int end = min(last, plan->active);
+    for (int r = max(first, plan->hits) + blockIdx.y; r < end; r += gridDim.y) {
+        int tag = plan->load[r];
+        auto src = host + (tag % experts) * stride;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += gridDim.x * blockDim.x) {
+            int id = units[3 * (tag / experts) + i / unit];
+            assert(static_cast<unsigned>(id) < num_units);
+            cache[id * unit + i % unit] = src[i];
+        }
     }
 }
 
@@ -35,13 +38,14 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
                             const TorchTensor& cpu13, const TorchTensor& s13,
                             const TorchTensor& cpu2, const TorchTensor& s2,
                             const TorchTensor& addresses, const TorchTensor& state,
-                            const TorchTensor& arena) {
+                            const TorchTensor& arena, bool direct) {
     const int m = x.size(0), n = m * 8;
     STD_TORCH_CHECK(m > 0 && m <= 16384, "Invalid MoE row count");
     check(x, x, ScalarType::Half, {m, 2048});
     check(logits, x, ScalarType::Half, {m, 128});
     const int slots = addresses.size(0), pitch = state.size(1);
     STD_TORCH_CHECK(slots > 0 && slots <= pitch && pitch <= experts, "Invalid expert slots");
+    STD_TORCH_CHECK(!direct || slots == experts, "Incomplete resident bank");
     check(addresses, x, ScalarType::Int, {slots, 3});
     check(state, x, ScalarType::Int, {2, pitch});
     check(arena, x, ScalarType::Int, {arena.size(0), 196608});
@@ -49,8 +53,8 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     check(s2, x, ScalarType::Half, {128, 6, 2048});
     DeviceGuard guard(x.get_device_index());
     auto stream = get_current_cuda_stream();
-    auto host13 = mapped(cpu13, 128, 3072);
-    auto host2 = mapped(cpu2, 48, 4096);
+    auto host13 = direct ? nullptr : mapped(cpu13, 128, 3072);
+    auto host2 = direct ? nullptr : mapped(cpu2, 48, 4096);
     auto make = [&](int a, int b, ScalarType type) {
         return torch::stable::empty({a, b}, type, std::nullopt, x.device());
     };
@@ -81,10 +85,12 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
         // Each slot contains two W13 unit IDs followed by one W2 unit ID.
         auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
         for (int first = 0; first < limit; first += slots) {
-            dim3 grid(32, std::min(slots, limit - first));
-            fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan->load + first,
-                                                width * k / 32, units, num_units);
-            cuda_check(cudaGetLastError());
+            if (!direct) {
+                dim3 grid(32, std::min(8, slots));
+                fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + slots,
+                                                    width * k / 32, units, num_units);
+                cuda_check(cudaGetLastError());
+            }
             kernel<<<144, 128, smem, stream>>>(
                 static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units,
                 static_cast<int4*>(y.mutable_data_ptr()), nullptr, nullptr, nullptr,
@@ -99,7 +105,7 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     auto routed = make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch));
+                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct));
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
     using Half = c10::Half;
     using Pair = vllm::PackedTypeConverter<Half>::Type;
