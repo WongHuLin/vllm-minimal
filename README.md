@@ -1,4 +1,4 @@
-# vLLM Minimal
+# vLLM Minimal · V0 全驻留
 
 单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。只提供固定批次的贪心生成。运行时使用 PyTorch、Triton、safetensors 和本地编译的 `vmini/ops.so`，不导入 vLLM Python 包。
 
@@ -10,7 +10,7 @@
 - [vLLM FlashAttention](https://github.com/vllm-project/flash-attention/tree/b273a02621d3c94bc747df67204f591b67f38fae) 的 `csrc/flash_attn/src` 头文件目录。
 - [CUTLASS](https://github.com/NVIDIA/cutlass) 的 `include` 目录，实测版本 4.5.0。
 
-在仓库根目录执行，三个路径参数依次对应上述目录。
+在仓库根目录运行。构建从固定版本的上游源码中选取需要的模板，只编译本模型使用的算子。切换版本或升级后须重新编译 `ops.so`，不可跨版本复用。
 
 ```bash
 python build.py "$VLLM_SRC" "$FA2_SRC" "$CUTLASS_INCLUDE"
@@ -20,27 +20,17 @@ CUDA_VISIBLE_DEVICES=0 python test.py
 
 ## 推理
 
-权重目录需要 `config.json` 和单文件 `model.safetensors`。接口输入和返回都是按请求排列的 token ID 列表。例子使用可选的 tokenizers 包进行文本转换。
+权重目录需要 `config.json` 和单文件 `model.safetensors`。每批预填最多 16,384 个 token。输入、输出均为按请求排列的 token ID 列表，输出只含新生成的 token，包括触发停止的 EOS。
 
 ```python
 import os
-from tokenizers import Tokenizer
 from vmini import LLM
 
-path = os.environ["MODEL"]
-tok = Tokenizer.from_file(path + "/tokenizer.json")
-model = LLM(path)
-ids = tok.encode("The capital of France is", add_special_tokens=False).ids
-output = model.generate([ids], max_tokens=12)[0]
-print(tok.decode(output))
+model = LLM(os.environ["MODEL"])
+tokens = model.generate([[785, 6722, 315, 9625, 374]], max_tokens=12)
+print(tokens)
 ```
 
-`max_tokens` 限制新增 token 数。返回值不含输入，遇到 EOS 时包含终止 token。所有专家驻留 GPU。一次预填总计最多 16384 个 token，KV 按批内最长序列分配，每页 16 个位置，实际容量受可用显存限制。
+48 层专家均常驻 GPU，不需要 CPU 权重副本。
 
-## 计算分块
-
-Marlin 根据路由展开前的输入行数选择 M 分块。少于 512 行使用 16 行，512 到 2,047 行使用 32 行，2,048 行及以上使用 48 行。QKV、输出投影、W13 和 W2 保持相同的 K 维归约顺序。升级后须重新编译 `ops.so`。
-
-## 确定性
-
-Marlin 每个输出块独立完成全 K 归约，MoE 按原路由位置稳定打包。门控和输出头使用固定分块的 Triton 投影，分页 FA2 使用单 split。测试覆盖固定参考 token、单请求与反序组批、拆分预填后的逐位 logits 和非法输入。参考用例来自同一检查点的 MoE Infer FP16 确定性路径。未验证跨 GPU 架构或跨工具链逐位一致。
+KV 按批内最长序列预留，每页 16 个位置。Marlin 按路由展开前的输入行数选择 M 分块，少于 512 行用 16，512–2,047 行用 32，2,048 行及以上用 48。K 维归约顺序固定。逐位一致性只在上述 A10 工具链验证。

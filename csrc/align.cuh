@@ -10,7 +10,7 @@ constexpr int tile = 256;
 // Rank each routing position within its expert in this tile. Warp counts are
 // ordered by warp index; the match mask orders equal IDs within one warp.
 __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
-                            int* owners, int* ranks, int* counts, int block_size) {
+                            int* ranks, int* counts) {
     __shared__ int hist[tile / 32][experts + 1];
     int t = threadIdx.x;
     int pos = blockIdx.x * tile + t;
@@ -18,8 +18,6 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
         hist[i / (experts + 1)][i % (experts + 1)] = 0;
     for (int i = pos; i < capacity; i += gridDim.x * tile)
         sorted[i] = n;
-    if (pos < (capacity + block_size - 1) / block_size)
-        owners[pos] = -1;
     __syncthreads();
     int expert = pos < n ? static_cast<int>(ids[pos]) : experts;
     int lane = t % 32;
@@ -76,7 +74,7 @@ cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, 
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
-                                            sorted, owners, work, counts, block_size);
+                                            sorted, work, counts);
     prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, padded, block_size);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, block_size);
     return cudaGetLastError();

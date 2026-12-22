@@ -16,7 +16,7 @@ ops = torch.ops.vmini
 
 @triton.jit
 def _project(X, W, Y, M, N: tl.constexpr, K: tl.constexpr):
-    # Keep gate and vocabulary projections on the same reduction tree for all M.
+    # Keep the same reduction tree across batch sizes.
     m = tl.program_id(0) * 16 + tl.arange(0, 16)
     n = tl.program_id(1) * 64 + tl.arange(0, 64)
     k = tl.arange(0, 64)
@@ -55,33 +55,28 @@ class LLM:
         inv = 1.0 / cfg["rope_theta"] ** (torch.arange(0, 128, 2, device=self.device).float() / 128)
         phase = torch.outer(torch.arange(self.context, device=self.device).float(), inv)
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).half()
-        self.scale = torch.ones((), device=self.device, dtype=torch.float32)
-
-    def _norm(self, x, weight):
-        out = torch.empty_like(x)
-        ops.rms_norm(out, x, weight, self.eps)
-        return out
 
     def _step(self, chunks, offsets, pages, cache):
         sizes = list(map(len, chunks))
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
-        lengths = torch.tensor([i + n for i, n in zip(offsets, sizes)], dtype=torch.int32, device=self.device)
-        pos = torch.tensor([p for i, n in zip(offsets, sizes) for p in range(i, i+n)], device=self.device)
-        slots = torch.tensor([i * pages.size(1) * 16 + p for i, (off, n) in
-                              enumerate(zip(offsets, sizes)) for p in range(off, off+n)], device=self.device)
+        positions = [range(off, off + n) for off, n in zip(offsets, sizes)]
+        lengths = torch.tensor([row.stop for row in positions], dtype=torch.int32, device=self.device)
+        pos = torch.tensor(list(chain.from_iterable(positions)), device=self.device)
+        stride = pages.size(-1) * 16
+        write = [i * stride + p for i, row in enumerate(positions) for p in row]
+        slots = torch.tensor(write, device=self.device)
+        max_q = max(sizes)
         ids = torch.tensor(list(chain.from_iterable(chunks)), device=self.device)
         residual = self.embedding[ids]
-        x = self._norm(residual, self.layers[0].input_norm)
+        x = ops.rms_norm(residual, self.layers[0].input_norm, self.eps)
         for i, (layer, kv) in enumerate(zip(self.layers, cache)):
             if i:
                 ops.fused_add_rms_norm(x, residual, layer.input_norm, self.eps)
             q, k, v = ops.linear(x, *layer.qkv).split((4096, 512, 512), dim=-1)
-            q = self._norm(q.view(-1, 32, 128), layer.q_norm)
-            k = self._norm(k.view(-1, 4, 128), layer.k_norm)
-            ops.rotary_embedding(pos, q.flatten(1), k.flatten(1), 128, self.rope, True)
-            ops.reshape_and_cache_flash(k, v.view(-1, 4, 128), kv[0], kv[1], slots,
-                                        "auto", self.scale, self.scale)
-            attn = ops.attention(q, kv, starts, lengths, pages, max(sizes))
+            q = ops.rms_norm(q.view(-1, 32, 128), layer.q_norm, self.eps)
+            k = ops.rms_norm(k.view(-1, 4, 128), layer.k_norm, self.eps)
+            ops.rotary_embedding(pos, q, k, self.rope)
+            attn = ops.attention(q, k, v.view(-1, 4, 128), kv, slots, starts, lengths, pages, max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
             x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2)

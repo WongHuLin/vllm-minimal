@@ -4,8 +4,9 @@
 #include "moe.h"
 #include "common.h"
 #include "align.cuh"
-#include "ops.h"
-#include "moe/moe_ops.h"
+#include "routing.cuh"
+#include "sum.cuh"
+#include "silu.cuh"
 
 template<int M>
 static auto expert_kernel() {
@@ -31,21 +32,24 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     };
     auto weights = make(m, 8, ScalarType::Float);
     auto ids = make(m, 8, ScalarType::Int);
-    auto indices = make(m, 8, ScalarType::Int);
-    topk_softmax(weights, ids, indices, logits, true, std::nullopt, std::nullopt);
-
     const int block_size = marlin_rows(m);
-    const int capacity = n + 128 * (block_size - 1);
+    const int capacity = n + experts * (block_size - 1);
     const int blocks = (capacity + block_size - 1) / block_size;
-    auto tmp = make(1, capacity + blocks + 1 + n + 128 * ((n + 255) / 256), ScalarType::Int);
+    auto tmp = make(1, capacity + blocks + 1 + n + experts * ((n + tile - 1) / tile), ScalarType::Int);
     auto rows = tmp.mutable_data_ptr<int>();
     auto owners = rows + capacity;
     auto padded = owners + blocks;
+    // The unused top-k source indices can share storage with the later row sort.
+    vllm::moe::topkGatingLauncherHelper<128, 4, 32, 16, int, __half, vllm::moe::SCORING_SOFTMAX>(
+        static_cast<const __half*>(logits.const_data_ptr()), nullptr, weights.mutable_data_ptr<float>(),
+        ids.mutable_data_ptr<int>(), rows, m, 8, 0, 128, true, nullptr, 1.0, stream, nullptr);
+    cuda_check(cudaGetLastError());
+
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, padded, padded + 1, block_size));
 
     auto kernel = block_size == 48 ? expert_kernel<3>()
                 : block_size == 32 ? expert_kernel<2>() : expert_kernel<1>();
-    const int smem = block_size * 16 + 4 * (block_size * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
+    const int smem = block_size * 16 + marlin_smem(block_size);
     auto gemm = [&](const TorchTensor& a, const TorchTensor& w, const TorchTensor& s, TorchTensor& y,
                     int width, int k, bool down) {
         kernel<<<144, 128, smem, stream>>>(
@@ -58,11 +62,28 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     };
     auto gate_up = make(n, 1536, ScalarType::Half);
     auto act = make(n, 768, ScalarType::Half);
-    auto routed = torch::stable::empty({m, 8, 2048}, ScalarType::Half, std::nullopt, x.device());
+    auto routed = make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     gemm(x, w13, s13, gate_up, 1536, 2048, false);
-    silu_and_mul(act, gate_up);
+    using Half = c10::Half;
+    using Pair = vllm::PackedTypeConverter<Half>::Type;
+    vllm::act_and_mul_kernel<Half, Pair, vllm::silu_kernel<Half>, vllm::packed_silu_kernel<Pair>,
+                             true, true, false><<<n, 768 / 8, 0, stream>>>(
+        static_cast<Half*>(act.mutable_data_ptr()), static_cast<const Half*>(gate_up.const_data_ptr()),
+        768, 0.f, 1.f, 0.f);
+    cuda_check(cudaGetLastError());
     gemm(act, w2, s2, routed, 2048, 768, true);
-    moe_sum(routed, y, std::nullopt, std::nullopt);
+    vllm::moe::moe_sum_vec_kernel<Half, int, 8, false><<<m, 256, 0, stream>>>(
+        static_cast<Half*>(y.mutable_data_ptr()), static_cast<const Half*>(routed.const_data_ptr()),
+        m, 2048, 8 * 2048, 2048, nullptr, nullptr, 0, 0);
+    cuda_check(cudaGetLastError());
     return y;
+}
+
+STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("moe(Tensor x, Tensor logits, Tensor w13, Tensor s13, Tensor w2, Tensor s2) -> Tensor");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
+    m.impl("moe", TORCH_BOX(&experts_forward));
 }

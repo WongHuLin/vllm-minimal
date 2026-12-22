@@ -26,3 +26,7 @@ inline void cuda_check(cudaError_t err) {
 inline int marlin_rows(int rows) {
     return rows >= 2048 ? 48 : rows >= 512 ? 32 : 16;
 }
+
+inline int marlin_smem(int rows) {
+    return 4 * (rows * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
+}
