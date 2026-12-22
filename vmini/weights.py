@@ -71,7 +71,6 @@ def load(path, slots, pool=None):
             mlp = prefix + "mlp."
 
             cache = []
-            banks = pool.weights(i) if pool else None
 
             def bank(*parts):
                 rows = [pack(f.get_tensor, *(f"{mlp}experts.{e}.{p}_proj" for p in parts))
@@ -82,14 +81,14 @@ def load(path, slots, pool=None):
                     # in host memory, and keep all scales in expert ID order.
                     cache.append(torch.empty_like(w, device="cpu", pin_memory=True).copy_(w))
                     if pool:
-                        w = banks[len(cache) - 1].copy_(w[:slots])
+                        w = pool.install(i, len(cache) == 2, w)
                     else:
                         w = w[:slots].clone()
                 return w, scales
 
             w13, w2 = bank("gate", "up"), bank("down")
             if pool:
-                cache.extend((pool.state[i], pool.physical[i]))
+                cache.extend((pool.state[i], pool.arena))
             elif cache:
                 state = torch.zeros((2, slots), dtype=torch.int32, device="cuda")
                 state[0] = torch.arange(slots, device="cuda")  # owners, then idle steps

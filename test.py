@@ -91,88 +91,68 @@ class TestPool(unittest.TestCase):
         cls.model = LLM(os.environ["MODEL"], kv_base_pages=1)
 
     @torch.inference_mode()
-    def test_physical_round_trip(self):
+    def test_global_lru_and_reuse(self):
         p = self.model.pool
-        layer = self.model.layers[0]
-        up, down = p.weights(0)
-        scales = [bank[1].clone() for bank in (layer.w13, layer.w2)]
-        p.begin(2)
+        gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
+        x = torch.randn(16, 2048, dtype=torch.float16, device="cuda")
+        def run(i):
+            l = p.layers[i]
+            return torch.ops.vmini.moe(x, gate.clone(), *l.w13, *l.w2, *l.cache)
+
+        # Activate every expert to fill any empty slots from previous tests.
+        for i in range(48):
+            run(i)
+        ref = run(7)
+        p.state[7, 1, 4] = 20
+        p.state[32, 1, 3] = 10
+        p.state[1, 1, 6] = 30
+        old = p.units.clone()
+        p.begin(3)
         try:
-            p.reserve([72 * 16, 16])
-            self.assertEqual((p.used, p.slots), (73, 127))
-            loan = int(p.physical[0, 127])
-            self.assertEqual(p.storage[0, int(p.page_map[0, 1])].data_ptr(), up[loan].data_ptr())
-            self.assertEqual(p.storage[0, int(p.page_map[0, 49])].data_ptr(), down[loan].data_ptr())
-            layers = torch.arange(48, device="cuda")
-            p.storage[layers, p.page_map[:, p.rows[1][0]].long()] = 37
-            p.reserve([73 * 16, 16])
-            self.assertTrue(all(l.cache[3].numel() == 126 for l in p.layers))
-            with self.assertRaises(ValueError):
-                p.reserve([p.capacity * 16, 16])
-            with self.assertRaises(ValueError):
-                p.reserve([16, 16])
-            with self.assertRaises(ValueError):
-                p.release([1, 1])
-            self.assertEqual((p.used, p.slots), (74, 126))
-            p.release([1])
-            self.assertEqual((p.used, p.slots), (1, 128))
-            self.assertTrue((p.storage[layers, p.page_map[:, p.rows[0][0]].long()] == 37).all())
-            self.assertTrue((p.state[:, 0, -2:] == -1).all())
-            for bank, scale in zip((layer.w13, layer.w2), scales):
-                self.assertTrue(scale.is_cuda and torch.equal(scale.view(torch.int16), bank[1].view(torch.int16)))
+            p.reserve([1, 1, 1])  # one base page, two borrowed slots
+            self.assertEqual((p.slots[1], p.slots[7], p.slots[32]), (127, 127, 128))
+            self.assertEqual(p.pairs[1:].flatten().tolist(), [*old[1, 6].tolist(), old[7, 4, 0].item()])
+            self.assertEqual(len(p.free), 2)
+            p.reserve([17, 1, 1])
+            self.assertEqual((len(p.loans), len(p.free)), (2, 0))
+            # A new, colder victim must not win the next return.
+            p.state[32, 1, 3] = 50
+            p.reserve([33, 1, 1])
+            self.assertEqual(p.slots[32], 127)
+            live = p.pairs.flatten().long()
+            p.storage[live] = 37
+            self.assertTrue(torch.equal(ref.view(torch.int16), run(7).view(torch.int16)))
+            self.assertTrue((p.storage[live] == 37).all())
+            keep = p.pairs[1:3].clone()
+            p.release([1, 2])
+            self.assertTrue(torch.equal(p.pairs, keep))
+            self.assertEqual((p.slots[1], p.slots[7], p.slots[32]), (128, 128, 127))
+            self.assertEqual(p.state[7, 0, 127].item(), -1)
+            self.assertTrue(torch.equal(ref.view(torch.int16), run(7).view(torch.int16)))
+            self.assertTrue((p.storage[keep.flatten().long()] == 37).all())
+            all_units = torch.cat((p.units[p.state[:, 0] != -2].flatten(), keep.flatten(), p.free))
+            self.assertEqual(all_units.unique().numel(), len(p.storage))
+            self.assertEqual(all_units.numel(), len(p.storage))
         finally:
             p.release([])
 
     @torch.inference_mode()
-    def test_lru_shrink(self):
+    def test_capacity_and_failure(self):
         p = self.model.pool
-        # Fill any empty slots left by a prior batch, then make a different
-        # prefix slot oldest in each layer. Give the two tail slots recent use.
-        gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
-        x = torch.zeros(16, 2048, dtype=torch.float16, device="cuda")
-        for i, layer in enumerate(p.layers):
-            torch.ops.vmini.moe(x, gate.clone(), *layer.w13, *layer.w2, *layer.cache)
-            p.state[i, 1, i] = 20
-            p.state[i, 1, 64] = 10
-            p.state[i, 0, 65] = -1
-        before = p.state.cpu()
-        physical = p.physical.cpu()
-        p.begin(2)
+        p.begin(1)
         try:
-            p.reserve([16, 16])  # first use the empty slot
-            p.reserve([16 * 145, 16])  # two more slots in one operation
-            self.assertEqual(p.slots, 125)
-            after = p.state.cpu()
-            current = p.physical.cpu()
-            page_map = p.page_map[:, 1:217].cpu()
-            for i, layer in enumerate(p.layers):
-                expected = set(before[i, 0].tolist()) - {-1, int(before[i, 0, i]), int(before[i, 0, 64])}
-                self.assertEqual(set(after[i, 0].tolist()), expected)
-                # Each donor gives exactly its own 48 W13 + 24 W2 pages.
-                donors = physical[i, [65, i, 64]]
-                self.assertTrue(torch.equal(current[i, 125:].flip(0), donors))
-                self.assertTrue(torch.equal(page_map[i], p.slot_pages[donors.long()].flatten().cpu()))
-                old = dict(zip(before[i, 0].tolist(), physical[i].tolist()))
-                self.assertEqual(current[i, :125].tolist(), [old[e] for e in after[i, 0].tolist()])
-                for j in (i, 64, 65):
-                    owner = int(after[i, 0, j])
-                    for bank, cpu in zip((layer.w13, layer.w2), layer.cache[:2]):
-                        self.assertTrue(torch.equal(bank[0][old[owner]].cpu(), cpu[owner]))
-            # Force misses and multiple waves. No fill may write a borrowed byte.
-            layers = torch.arange(48, device="cuda")[:, None]
-            pages = p.page_map[:, 1:217].long()
-            p.storage[layers, pages] = 37
-            for layer in p.layers:
-                torch.ops.vmini.moe(x, gate.clone(), *layer.w13, *layer.w2, *layer.cache)
-            self.assertTrue((p.storage[layers, pages] == 37).all())
-            after = p.state.cpu()
-            p.release([1])
-            self.assertEqual(p.slots, 128)
-            self.assertTrue((p.state[:, 0, 125:] == -1).all())
-            p.reserve([32])
-            self.assertTrue(torch.equal(p.state[:, :, :125].cpu(), after))
+            p.reserve([16 * p.capacity])
+            self.assertEqual(p.slots, [1] * 48)
+            with self.assertRaises(ValueError):
+                p.reserve([16 * p.capacity + 1])
+            with self.assertRaises(ValueError):
+                p.reserve([16])
+            with self.assertRaises(ValueError):
+                p.release([0, 0])
+            self.assertEqual(p.used, p.capacity)
         finally:
             p.release([])
+        self.assertEqual(p.slots, [128] * 48)
 
     def test_early_stop_and_reuse(self):
         m = self.model
@@ -185,7 +165,7 @@ class TestPool(unittest.TestCase):
             expected = m.generate([other], 12)[0]
             self.assertGreater(len(expected), 1)
             self.assertEqual(m.generate([long, other], 12), [[stop], expected])
-            self.assertEqual((m.pool.peak_pages, m.pool.used, m.pool.slots), (76, 0, 128))
+            self.assertEqual((m.pool.peak_pages, m.pool.used, m.pool.slots), (76, 0, [128] * 48))
             self.assertEqual(m.generate([other], 12), [expected])
         finally:
             m.stop = original
