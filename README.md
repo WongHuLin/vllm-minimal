@@ -1,0 +1,42 @@
+# vLLM Minimal
+
+单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。只提供固定批次的贪心生成。运行时使用 PyTorch、Triton、safetensors 和本地编译的 `vmini/ops.so`，不导入 vLLM Python 包。
+
+## 构建
+
+实测环境为 Linux、Python 3.12、CUDA 12.6、PyTorch 2.13.0+cu126、Triton 3.7.1、safetensors 0.8.0。需要 nvcc、C++ 编译器、Git 和 patch。准备三份外部源码，放在仓库外。
+
+- [vLLM](https://github.com/vllm-project/vllm/tree/77154ca6116ae34cbfe314beef1016bde9b63989) 的干净 Git 工作树。
+- [vLLM FlashAttention](https://github.com/vllm-project/flash-attention/tree/b273a02621d3c94bc747df67204f591b67f38fae) 的 `csrc/flash_attn/src` 头文件目录。
+- [CUTLASS](https://github.com/NVIDIA/cutlass) 的 `include` 目录，实测版本 4.5.0。
+
+在仓库根目录执行，三个路径参数依次对应上述目录。
+
+```bash
+python build.py "$VLLM_SRC" "$FA2_SRC" "$CUTLASS_INCLUDE"
+export MODEL=/path/to/Qwen3-30B-A3B-GPTQ-Int4
+CUDA_VISIBLE_DEVICES=0 python test.py
+```
+
+## 推理
+
+权重目录需要 `config.json` 和单文件 `model.safetensors`。接口输入和返回都是按请求排列的 token ID 列表。例子使用可选的 tokenizers 包进行文本转换。
+
+```python
+import os
+from tokenizers import Tokenizer
+from vmini import LLM
+
+path = os.environ["MODEL"]
+tok = Tokenizer.from_file(path + "/tokenizer.json")
+model = LLM(path)
+ids = tok.encode("The capital of France is", add_special_tokens=False).ids
+output = model.generate([ids], max_tokens=12)[0]
+print(tok.decode(output))
+```
+
+`max_tokens` 限制新增 token 数。返回值不含输入，遇到 EOS 时包含终止 token。所有专家驻留 GPU。一次预填总计最多 16384 个 token，KV 按批内最长序列分配，每页 16 个位置，实际容量受可用显存限制。
+
+## 确定性
+
+Marlin 每个输出块独立完成全 K 归约，MoE 按原路由位置稳定打包。门控和输出头使用固定分块的 Triton 投影，分页 FA2 使用单 split。测试覆盖固定参考 token、单请求与反序组批、拆分预填后的逐位 logits 和非法输入。参考用例来自同一检查点的 MoE Infer FP16 确定性路径。未验证跨 GPU 架构或跨工具链逐位一致。

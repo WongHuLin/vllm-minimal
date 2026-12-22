@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// vLLM FA2 varlen forward, FP16 hdim128, paged KV and one split.
+#include "flash.h"
+#include "flash_fwd_kernel.h"
+#include "common.h"
+
+using Traits = Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::half_t>;
+using Params = flash::Flash_fwd_params;
+
+__global__ void paged_attention(__grid_constant__ const Params params) {
+    flash::compute_attn_splitkv<Traits, true, false, false, false, true, false, false, false>(params);
+}
+
+TorchTensor attention(TorchTensor& q, TorchTensor& kv, TorchTensor& starts, TorchTensor& lengths, TorchTensor& pages, int64_t max_q) {
+    const int batch = lengths.size(0), rows = q.size(0), blocks = kv.size(1);
+    const int stride = pages.size(1);
+    STD_TORCH_CHECK(batch > 0 && batch <= rows && max_q > 0 && max_q <= rows &&
+                    stride > 0 && blocks >= stride * batch, "Invalid attention layout");
+    check(q, q, ScalarType::Half, {rows, 32, 128});
+    check(kv, q, ScalarType::Half, {2, blocks, 16, 4, 128});
+    check(pages, q, ScalarType::Int, {batch, stride});
+    check(starts, q, ScalarType::Int, {batch + 1});
+    check(lengths, q, ScalarType::Int, {batch});
+    DeviceGuard guard(q.get_device_index());
+    auto y = torch::stable::empty(q.sizes(), ScalarType::Half, std::nullopt, q.device());
+    auto lse = torch::stable::empty({32, rows}, ScalarType::Float, std::nullopt, q.device());
+
+    Params p{};
+    p.q_ptr = q.mutable_data_ptr();
+    p.o_ptr = y.mutable_data_ptr();
+    p.k_ptr = kv.mutable_data_ptr();
+    p.v_ptr = static_cast<char*>(p.k_ptr) + kv.stride(0) * sizeof(half);
+    p.q_row_stride = p.o_row_stride = 32 * 128;
+    p.k_row_stride = p.v_row_stride = 4 * 128;
+    p.k_batch_stride = p.v_batch_stride = kv.stride(1);
+    p.q_head_stride = p.k_head_stride = p.v_head_stride = p.o_head_stride = 128;
+    p.b = batch;
+    p.h = 32;
+    p.h_k = 4;
+    p.h_h_k_ratio = 8;
+    p.d = p.d_rounded = 128;
+    p.seqlen_q = max_q;
+    p.seqlen_k = stride * 16;
+    p.seqlen_q_rounded = (max_q + 127) / 128 * 128;
+    p.seqlen_k_rounded = (p.seqlen_k + 127) / 128 * 128;
+    p.total_q = rows;
+    p.cu_seqlens_q = starts.mutable_data_ptr<int>();
+    p.seqused_k = lengths.mutable_data_ptr<int>();
+    p.is_seqlens_k_cumulative = true;
+    p.softmax_lse_ptr = lse.mutable_data_ptr();
+    p.unpadded_lse = true;
+    p.scale_softmax = float(1.0 / std::sqrt(128.0));
+    p.scale_softmax_log2 = p.scale_softmax * M_LOG2E;
+    p.p_dropout = p.rp_dropout = 1.f;
+    p.p_dropout_in_uint8_t = 255;
+    p.scale_softmax_rp_dropout = p.scale_softmax;
+    p.is_causal = true;
+    p.window_size_left = p.seqlen_k;
+    p.window_size_right = 0;
+    p.block_table = pages.mutable_data_ptr<int>();
+    p.block_table_batch_stride = stride;
+    p.page_block_size = 16;
+    p.num_splits = 1;
+    cuda_check(cudaFuncSetAttribute(paged_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    Traits::kSmemSize));
+    dim3 grid((max_q + 63) / 64, batch, 32);
+    paged_attention<<<grid, Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
+    cuda_check(cudaGetLastError());
+    return y;
+}

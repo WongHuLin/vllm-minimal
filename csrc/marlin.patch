@@ -1,0 +1,55 @@
+--- dense.h
++++ dense.h
+@@ -276,4 +276,9 @@
+   using Adtype = MarlinScalarType<a_type_id>;
+   using Cdtype = MarlinScalarType<c_type_id>;
++  // One M tile per grid row. The X axis covers N once, with no split K.
++  const int row = blockIdx.y * 16;
++  A0 += row * (lda / 8);
++  C0 += row * (prob_n / 8);
++  prob_m = min(prob_m - row, 16);
+   const int4* A = A0;
+   int4* C = C0;
+--- moe.h
++++ moe.h
+@@ -359,32 +359,14 @@
+   int k_tiles = prob_k / 16 / thread_k_blocks;
+   int n_tiles = prob_n / 16 / thread_n_blocks;
+-
++
++  // A CTA finishes the whole K reduction for every tile it owns.
+   int global_mn_tiles = parallel * n_tiles;
+-  int part2_mn_tiles = global_mn_tiles;
+-  int part1_mn_iters = 0;
++  int part2_mn_tiles = 0;
++  int part1_mn_iters = div_ceil(
++      max(global_mn_tiles - static_cast<int>(blockIdx.x), 0),
++      static_cast<int>(gridDim.x));
+   bool in_part2 = false;
+-
+-  // we use DP + two-tile SK here
+-  // part1: DP
+-  // part2: two-tile SK
+-  // see https://github.com/vllm-project/vllm/pull/24722 for more details
+-  if (global_mn_tiles > gridDim.x) {
+-    part2_mn_tiles = global_mn_tiles % gridDim.x;
+-    if (part2_mn_tiles * 3 <= gridDim.x) part2_mn_tiles += gridDim.x;
+-    part1_mn_iters = (global_mn_tiles - part2_mn_tiles) / gridDim.x;
+-  }
+-
+-  int iters = div_ceil(k_tiles * part2_mn_tiles, gridDim.x);
+-
+-  if constexpr (group_blocks != -1) {
+-    if (group_blocks >= thread_k_blocks) {
+-      // Ensure that the number of tiles in each stripe is a multiple of the
+-      // groupsize; this avoids an annoying special case where a stripe starts
+-      // in the middle of group.
+-      iters = (group_blocks / thread_k_blocks) *
+-              div_ceil(iters, (group_blocks / thread_k_blocks));
+-    }
+-  }
++  int iters = 0;
+-
++
+   int slice_row = 0;
+   int slice_col_par = blockIdx.x;
