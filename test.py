@@ -71,6 +71,25 @@ class TestGreedy(unittest.TestCase):
                 self.assertEqual(ids.unique().numel(), slots)
                 self.assertTrue(torch.equal(a, w13[ids]) and torch.equal(b, w2[ids]))
 
+    @torch.inference_mode()
+    def test_marlin_tile_boundaries(self):
+        layer = self.model.layers[0]
+        ops = torch.ops.vmini
+        x = torch.randn(2049, 2048, device="cuda", dtype=torch.float16)
+        gate = torch.randn(2049, 128, device="cuda", dtype=torch.float16)
+
+        def run(a, g):
+            return ops.moe(a, g, *layer.w13, *layer.w2)
+
+        # Chunks below 512 use the original 16-row reduction.
+        ref = torch.cat([run(a, g) for a, g in zip(x.split(511), gate.split(511))])
+        linear = torch.cat([ops.linear(a, *layer.qkv) for a in x.split(511)])
+        for n in (511, 512, 513, 2047, 2048, 2049):
+            y = run(x[:n], gate[:n])
+            qkv = ops.linear(x[:n], *layer.qkv)
+            self.assertTrue(torch.equal(y.view(torch.int16), ref[:n].view(torch.int16)), n)
+            self.assertTrue(torch.equal(qkv.view(torch.int16), linear[:n].view(torch.int16)), n)
+
     def test_invalid_input(self):
         for slots in (0, 129, True, 2.5):
             with self.assertRaises(ValueError):
