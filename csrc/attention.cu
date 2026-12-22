@@ -9,8 +9,9 @@
 using Traits = Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::half_t>;
 using Params = flash::Flash_fwd_params;
 
+template<bool Causal>
 __global__ void paged_attention(__grid_constant__ const Params params) {
-    flash::compute_attn_splitkv<Traits, true, false, false, false, true, false, false, false>(params);
+    flash::compute_attn_splitkv<Traits, Causal, false, false, false, true, false, false, false>(params);
 }
 
 TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTensor& kv,
@@ -79,8 +80,24 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
             kv.stride(1), kv.stride(2), kv.stride(3), k.stride(0), v.stride(0), 4, 128, 16, nullptr, nullptr, 0);
     cuda_check(cudaGetLastError());
     static_assert(Traits::kSmemSize <= 48 * 1024, "Larger tiles require shared memory opt-in");
-    dim3 grid((max_q + 63) / 64, batch, 32);
-    paged_attention<<<grid, Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
+    if (max_q == 1 && rows == batch) {
+        // All eight Q heads see the same prefix, including the just-written KV.
+        // View [batch, 4, 8, 128] as [batch, 8, 4, 128] without a transpose.
+        p.cu_seqlens_q = nullptr;
+        p.q_batch_stride = p.o_batch_stride = 32 * 128;
+        p.q_row_stride = p.o_row_stride = 128;
+        p.q_head_stride = p.o_head_stride = 8 * 128;
+        p.h = 4;
+        p.h_h_k_ratio = 1;
+        p.seqlen_q = 8;
+        p.total_q = batch * 8;
+        p.unpadded_lse = false;
+        p.is_causal = false;
+        paged_attention<false><<<dim3(1, batch, 4), Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
+    } else {
+        dim3 grid((max_q + 63) / 64, batch, 32);
+        paged_attention<true><<<grid, Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
+    }
     cuda_check(cudaGetLastError());
     return y;
 }
