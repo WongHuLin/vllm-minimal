@@ -38,14 +38,16 @@ def project(x, weight):
 
 class LLM:
     @torch.inference_mode()
-    def __init__(self, path):
+    def __init__(self, path, gpu_expert_slots=128):
+        if type(gpu_expert_slots) is not int or not 1 <= gpu_expert_slots <= 128:
+            raise ValueError("gpu_expert_slots must be an integer in [1, 128]")
         path = Path(path)
         cfg = json.loads((path / "config.json").read_text())
         check_config(cfg)
         if torch.cuda.get_device_capability() != (8, 6):
             raise ValueError("This build requires SM86")
         torch.ops.load_library(str(Path(__file__).with_name("ops.so")))
-        self.embedding, self.layers, self.norm, self.head = load(path)
+        self.embedding, self.layers, self.norm, self.head = load(path, gpu_expert_slots)
         self.device = self.embedding.device
         self.eps = cfg["rms_norm_eps"]
         self.context = cfg["max_position_embeddings"]
@@ -84,7 +86,7 @@ class LLM:
             attn = ops.attention(q, kv, starts, lengths, pages, max(sizes))
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2)
+            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *layer.cache)
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
         return project(x.index_select(0, starts[1:] - 1), self.head)
 

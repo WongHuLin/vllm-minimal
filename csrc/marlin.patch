@@ -12,7 +12,14 @@
    int4* C = C0;
 --- moe.h
 +++ moe.h
-@@ -359,32 +359,14 @@
+@@ -278,1 +278,5 @@
+-  int num_tokens_past_padded = num_tokens_past_padded_ptr[0];
++  int begin = num_tokens_past_padded_ptr[0];
++  int num_tokens_past_padded = num_tokens_past_padded_ptr[1] - begin;
++  if (!num_tokens_past_padded) return;
++  sorted_token_ids_ptr += begin;
++  expert_ids_ptr += begin / 16;
+@@ -359,32 +363,14 @@
    int k_tiles = prob_k / 16 / thread_k_blocks;
    int n_tiles = prob_n / 16 / thread_n_blocks;
 -
@@ -53,3 +60,10 @@
 +
    int slice_row = 0;
    int slice_col_par = blockIdx.x;
+@@ -514,1 +500,2 @@
+-    expert_id = expert_ids_ptr[block_id];
++    int owner = expert_ids_ptr[block_id];
++    expert_id = owner & 127;  // Scales stay in logical expert order.
+@@ -520,1 +507,1 @@
+-    B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
++    B_expert_off = (owner >> 7) * prob_n * prob_k / (pack_factor * 4);

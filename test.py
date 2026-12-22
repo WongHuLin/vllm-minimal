@@ -46,7 +46,35 @@ class TestGreedy(unittest.TestCase):
         split = self.model._step([[13], prompt[-1:]], [len(FRANCE), len(prompt)-1], pages, cache)
         self.assertTrue(torch.equal(full[0].view(torch.int16), split[1].view(torch.int16)))
 
+    @torch.inference_mode()
+    def test_expert_cache(self):
+        # Force all 128 experts, then change the working set and reuse the cache.
+        layer = self.model.layers[0]
+        w13, s13 = layer.w13
+        w2, s2 = layer.w2
+        host = [t.cpu().pin_memory() for t in (w13, w2)]
+        moe = torch.ops.vmini.moe
+        torch.manual_seed(42)
+        for slots in (1, 7, 32, 96, 127):
+            a, b = w13[:slots].clone(), w2[:slots].clone()
+            state = torch.zeros(2, slots, dtype=torch.int32, device="cuda")
+            state[0] = torch.arange(slots, device="cuda")
+            for m in (32, 1, 9, 257, 2):
+                x = torch.randn(m, 2048, device="cuda", dtype=torch.float16)
+                gate = torch.randn(m, 128, device="cuda", dtype=torch.float16)
+                if m == 32:
+                    gate.view(-1, 16, 16, 8).diagonal(dim1=1, dim2=2).add_(20)
+                ref = moe(x, gate, w13, s13, w2, s2)
+                y = moe(x, gate, a, s13, b, s2, *host, state)
+                self.assertTrue(torch.equal(ref.view(torch.int16), y.view(torch.int16)), (slots, m))
+                ids = state[0].long()
+                self.assertEqual(ids.unique().numel(), slots)
+                self.assertTrue(torch.equal(a, w13[ids]) and torch.equal(b, w2[ids]))
+
     def test_invalid_input(self):
+        for slots in (0, 129, True, 2.5):
+            with self.assertRaises(ValueError):
+                LLM(os.environ["MODEL"], gpu_expert_slots=slots)
         for prompts in ([], [[]], [[-1]], [[151936]]):
             with self.assertRaises(ValueError):
                 self.model.generate(prompts)
