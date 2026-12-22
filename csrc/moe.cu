@@ -25,6 +25,12 @@ static const int4* mapped(const TorchTensor& host, const TorchTensor& w) {
     return static_cast<const int4*>(ptr);
 }
 
+template<int M>
+static auto expert_kernel() {
+    constexpr auto fp16 = vllm::kFloat16.id();
+    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false>;
+}
+
 TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
                             const TorchTensor& w13, const TorchTensor& s13,
                             const TorchTensor& w2, const TorchTensor& s2,
@@ -56,17 +62,17 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     auto indices = make(m, 8, ScalarType::Int);
     topk_softmax(weights, ids, indices, logits, true, std::nullopt, std::nullopt);
 
-    const int capacity = n + 128 * 15;
-    const int blocks = (capacity + 15) / 16;
+    const int block_size = marlin_rows(m);
+    const int capacity = n + 128 * (block_size - 1);
+    const int blocks = (capacity + block_size - 1) / block_size;
     auto tmp = make(1, capacity + blocks + sizeof(Plan) / sizeof(int) + n + 128 * ((n + 255) / 256), ScalarType::Int);
     auto rows = tmp.mutable_data_ptr<int>();
     auto owners = rows + capacity;
     auto plan = reinterpret_cast<Plan*>(owners + blocks);
 
-    constexpr auto fp16 = vllm::kFloat16.id();
-    auto kernel = mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16,
-                                   128, 1, 8, 4, false, 4, 8, false>;
-    constexpr int smem = 16 * 16 + 4 * (16 * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
+    auto kernel = block_size == 48 ? expert_kernel<3>()
+                : block_size == 32 ? expert_kernel<2>() : expert_kernel<1>();
+    const int smem = block_size * 16 + 4 * (block_size * 64 * 2 + 64 * 128 / 2 + 128 * 2) + 128 * 2;
     auto gemm = [&](const TorchTensor& a, const TorchTensor& w, const TorchTensor& s, TorchTensor& y,
                     int width, int k, const int4* host, bool down) {
         int limit = state ? std::min(experts, n) : experts;
@@ -91,7 +97,7 @@ TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
     auto routed = torch::stable::empty({m, 8, 2048}, ScalarType::Half, std::nullopt, x.device());
     auto y = make(m, 2048, ScalarType::Half);
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state ? state->mutable_data_ptr<int>() : nullptr));
+                          reinterpret_cast<int*>(plan + 1), slots, state ? state->mutable_data_ptr<int>() : nullptr, block_size));
     gemm(x, w13, s13, gate_up, 1536, 2048, host13, false);
     silu_and_mul(act, gate_up);
     gemm(act, w2, s2, routed, 2048, 768, host2, true);
