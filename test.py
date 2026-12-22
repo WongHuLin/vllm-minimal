@@ -38,6 +38,24 @@ class TestGreedy(unittest.TestCase):
         self.assertEqual(self.model.generate(prompts, 16), expected)
 
     @torch.inference_mode()
+    def test_single_token_gqa(self):
+        # A larger query bound selects ordinary causal FA2 on the same data.
+        lengths = torch.tensor([1, 15, 16, 17, 63, 64, 65, 129], device="cuda", dtype=torch.int32)
+        batch = len(lengths)
+        starts = torch.arange(batch + 1, device="cuda", dtype=torch.int32)
+        q = torch.randn(batch, 32, 128, device="cuda", dtype=torch.half)
+        k, v = q[:, :4].contiguous(), q[:, 4:8]
+        pages = torch.randperm(batch * 9, device="cuda", dtype=torch.int32).view(batch, 9)
+        kv = q.new_empty((3, 2, 24, 16, 4, 128)).normal_()
+        pages = (pages // 24) * 48 + pages % 24
+        pos = lengths.long() - 1
+        slots = pages[starts[:-1].long(), pos // 16].long() * 16 + pos % 16
+        args = (q, k, v, kv, slots, starts, lengths, pages)
+        ref = torch.ops.vmini.attention(*args, 2)
+        actual = torch.ops.vmini.attention(*args, 1)
+        self.assertTrue(torch.equal(actual.view(torch.int16), ref.view(torch.int16)))
+
+    @torch.inference_mode()
     def test_bitwise_logits(self):
         model = self.model
         pool = model.pool
