@@ -10,7 +10,7 @@ constexpr int tile = 256;
 // Rank each routing position within its expert in this tile. Warp counts are
 // ordered by warp index; the match mask orders equal IDs within one warp.
 __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
-                            int* owners, int* ranks, int* counts, int block_size) {
+                            int* ranks, int* counts) {
     __shared__ int hist[tile / 32][experts + 1];
     int t = threadIdx.x;
     int pos = blockIdx.x * tile + t;
@@ -18,8 +18,6 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
         hist[i / (experts + 1)][i % (experts + 1)] = 0;
     for (int i = pos; i < capacity; i += gridDim.x * tile)
         sorted[i] = n;
-    if (pos < (capacity + block_size - 1) / block_size)
-        owners[pos] = -1;
     __syncthreads();
     int expert = pos < n ? static_cast<int>(ids[pos]) : experts;
     int lane = t % 32;
@@ -61,7 +59,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan) {
     int e = threadIdx.x;
     active[e] = size != 0;
     resident[e] = -1;
-    __syncthreads();
+    int total = __syncthreads_count(size != 0);
     int id = e < slots ? state[e] : 0;
     if (e < slots) resident[id] = e;
     __syncthreads();
@@ -74,8 +72,6 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan) {
     key[e] = !size ? 2 * experts : hit >= 0 ? hit : experts + e;
     __syncthreads();
     int rank = rank_key(key, e, experts);
-    __shared__ int used[experts];
-    used[rank] = size;
     int slot = order[rank % slots];
     int tag = slot * experts + e;
     plan->owner[e] = tag;
@@ -83,7 +79,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan) {
     if (e < slots) state[slots + e] = age;
     __syncthreads();
     // Only the last expert assigned to each slot remains cached.
-    if (size && (rank + slots >= experts || !used[rank + slots])) {
+    if (size && rank + slots >= total) {
         state[slot] = e;
         state[slots + slot] = 0;
     }
@@ -135,7 +131,7 @@ cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, 
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
-                                            sorted, owners, work, counts, block_size);
+                                            sorted, work, counts);
     prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, block_size);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, state ? plan : nullptr, block_size);
     return cudaGetLastError();

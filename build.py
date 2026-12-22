@@ -32,26 +32,41 @@ def build(vllm, fa2, cutlass, out):
         (out / f"{name}.h").write_bytes((folder / "marlin_template.h").read_bytes())
     subprocess.run(["patch", "-p0", "-i", CSRC / "marlin.patch"], cwd=out, check=True)
     repack = (dense / "gptq_marlin_repack.cu").read_text()
-    (out / "repack.cu").write_text(repack.replace("STABLE_TORCH_LIBRARY_IMPL(_C,", "STABLE_TORCH_LIBRARY_IMPL(vmini,"))
-    # Fixed vectorized FP16 normalization, independent of environment and M.
-    norm = (src / "layernorm_kernels.cu").read_text()
-    norm = norm.replace("vllm::vllm_is_batch_invariant()", "false")
-    norm = norm.replace("((num_tokens < 256) ? 1024 : 256)", "256")
-    (out / "norm.cu").write_text(norm)
-    units = [src / f"{name}.cu" for name in (
-        "pos_encoding_kernels", "cache_kernels",
-        "activation_kernels", "moe/topk_softmax_kernels", "moe/moe_align_sum_kernels",
-    )] + [out / "repack.cu", out / "norm.cu", CSRC / "bindings.cpp",
-          CSRC / "dense.cu", CSRC / "moe.cu", CSRC / "attention.cu"]
+    repack = repack.replace("STABLE_TORCH_LIBRARY_IMPL(_C,", "STABLE_TORCH_LIBRARY_IMPL(vmini,")
+    # GPTQ INT4 with FP16 activations has exactly one valid packing layout.
+    (out / "repack.cu").write_text("".join(
+        line for line in repack.splitlines(keepends=True)
+        if not line.startswith("  CALL_IF(") or line.strip() == "CALL_IF(4, false)"
+    ))
+
+    # Use only the kernel templates from the pinned sources. Compiling
+    # their dispatchers also instantiates MLA, LoRA and unused model shapes.
+    def templates(name, last, depth=1):
+        text = (src / f"{name}.cu").read_text()
+        end = text.index("\n}\n", text.index(last)) + 3
+        return text[:end] + "}" * depth + "\n"
+
+    (out / "norm.cuh").write_text(templates("layernorm_kernels", "fused_add_rms_norm_kernel("))
+    (out / "rope.cuh").write_text(templates("pos_encoding_kernels", "void rotary_embedding_kernel("))
+    (out / "routing.cuh").write_text(templates("moe/topk_softmax_kernels", "void topkGatingLauncherHelper(", 2))
+    (out / "sum.cuh").write_text(templates("moe/moe_align_sum_kernels", "void moe_sum_vec_kernel(", 2))
+    (out / "silu.cuh").write_text(templates("activation_kernels", "packed_silu_kernel("))
+    cache = templates("cache_kernels", "void reshape_and_cache_flash_kernel(")
+    # Skip the block-swap host functions before the first kernel namespace.
+    cache = cache.replace('#include "concat_mla_q.cuh"', '')
+    cache = cache[:cache.index("void swap_blocks(")] + cache[cache.index("namespace vllm {"):]
+    (out / "kv.cuh").write_text(cache)
+
+    units = [out / "repack.cu", CSRC / "dense.cu", CSRC / "moe.cu", CSRC / "attention.cu"]
 
     def compile_one(unit):
         obj = out / (unit.stem + ".o")
         headers = [src, out, TORCH / "include"]
-        flags = ["-DUSE_CUDA", "-DENABLE_FP8", "-DTORCH_TARGET_VERSION=0x020B000000000000ULL"]
+        flags = ["-DUSE_CUDA", "-DTORCH_TARGET_VERSION=0x020B000000000000ULL"]
         if unit.stem in ("dense", "repack"):
             headers.append(dense)
         if unit.stem == "moe":
-            headers.append(moe)
+            headers.extend([moe, src / "moe"])
         if unit.stem == "attention":
             headers.extend([fa2, cutlass])
             flags += ["--use_fast_math", "-DFLASHATTENTION_DISABLE_DROPOUT"]
@@ -61,7 +76,7 @@ def build(vllm, fa2, cutlass, out):
                         *[f"-I{p}" for p in headers], "-c", unit, "-o", obj], check=True)
         return obj
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=len(units)) as pool:
         objects = list(pool.map(compile_one, units))
     lib = out / "ops.so"
     subprocess.run(["nvcc", "--shared", *objects, f"-L{TORCH / 'lib'}",

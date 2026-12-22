@@ -3,6 +3,8 @@
 #include "flash.h"
 #include "flash_fwd_kernel.h"
 #include "common.h"
+#include "kv.cuh"
+#include <torch/csrc/stable/ops.h>
 
 using Traits = Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::half_t>;
 using Params = flash::Flash_fwd_params;
@@ -11,7 +13,9 @@ __global__ void paged_attention(__grid_constant__ const Params params) {
     flash::compute_attn_splitkv<Traits, true, false, false, false, true, false, false, false>(params);
 }
 
-TorchTensor attention(TorchTensor& q, TorchTensor& kv, TorchTensor& starts, TorchTensor& lengths, TorchTensor& pages, int64_t max_q) {
+TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTensor& kv,
+                      TorchTensor& slots, TorchTensor& starts, TorchTensor& lengths,
+                      TorchTensor& pages, int64_t max_q) {
     const int batch = lengths.size(0), rows = q.size(0), blocks = kv.size(1);
     const int stride = pages.size(1);
     STD_TORCH_CHECK(batch > 0 && batch <= rows && max_q > 0 && max_q <= rows &&
@@ -21,6 +25,12 @@ TorchTensor attention(TorchTensor& q, TorchTensor& kv, TorchTensor& starts, Torc
     check(pages, q, ScalarType::Int, {batch, stride});
     check(starts, q, ScalarType::Int, {batch + 1});
     check(lengths, q, ScalarType::Int, {batch});
+    check(k, q, ScalarType::Half, {rows, 4, 128});
+    // V is a strided view of the QKV projection.
+    STD_TORCH_CHECK(v.device() == q.device() && v.scalar_type() == ScalarType::Half &&
+                    k.sizes() == v.sizes() && v.stride(1) == 128 && v.stride(2) == 1 &&
+                    slots.device() == q.device() && slots.scalar_type() == ScalarType::Long &&
+                    slots.is_contiguous() && slots.numel() == rows, "Invalid KV inputs");
     DeviceGuard guard(q.get_device_index());
     auto y = torch::stable::empty(q.sizes(), ScalarType::Half, std::nullopt, q.device());
     auto lse = torch::stable::empty({32, rows}, ScalarType::Float, std::nullopt, q.device());
@@ -61,10 +71,25 @@ TorchTensor attention(TorchTensor& q, TorchTensor& kv, TorchTensor& starts, Torc
     p.block_table_batch_stride = stride;
     p.page_block_size = 16;
     p.num_splits = 1;
+    // FP16 K/V writes use the original auto-cache kernel, without quantization scales.
+    vllm::reshape_and_cache_flash_kernel<uint16_t, uint16_t, vllm::Fp8KVCacheDataType::kAuto>
+        <<<rows, 512, 0, get_current_cuda_stream()>>>(
+            static_cast<const uint16_t*>(k.const_data_ptr()), static_cast<const uint16_t*>(v.const_data_ptr()),
+            static_cast<uint16_t*>(p.k_ptr), static_cast<uint16_t*>(p.v_ptr), slots.const_data_ptr<int64_t>(),
+            kv.stride(1), kv.stride(2), kv.stride(3), k.stride(0), v.stride(0), 4, 128, 16, nullptr, nullptr, 0);
+    cuda_check(cudaGetLastError());
     cuda_check(cudaFuncSetAttribute(paged_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     Traits::kSmemSize));
     dim3 grid((max_q + 63) / 64, batch, 32);
     paged_attention<<<grid, Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
     cuda_check(cudaGetLastError());
     return y;
+}
+
+STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("attention(Tensor q, Tensor k, Tensor v, Tensor! kv, Tensor slots, Tensor starts, Tensor lengths, Tensor pages, int max_q) -> Tensor");
+}
+
+STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
+    m.impl("attention", TORCH_BOX(&attention));
 }
