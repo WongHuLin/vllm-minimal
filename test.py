@@ -121,6 +121,40 @@ class TestPool(unittest.TestCase):
         finally:
             p.release([])
 
+    @torch.inference_mode()
+    def test_lru_shrink(self):
+        p = self.model.pool
+        # Fill any empty slots left by a prior batch, then make a different
+        # prefix slot oldest in each layer. Give the two tail slots recent use.
+        gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
+        x = torch.zeros(16, 2048, dtype=torch.float16, device="cuda")
+        for i, layer in enumerate(p.layers):
+            torch.ops.vmini.moe(x, gate.clone(), *layer.w13, *layer.w2, *layer.cache)
+            p.state[i, 1, i] = 20
+            p.state[i, 1, 64] = 10
+            p.state[i, 0, 65] = -1
+        before = p.state.cpu()
+        p.begin(2)
+        try:
+            p.reserve([16, 16])  # first use the empty slot
+            p.reserve([16 * 145, 16])  # two more slots in one operation
+            self.assertEqual(p.slots, 125)
+            after = p.state.cpu()
+            for i, layer in enumerate(p.layers):
+                expected = set(before[i, 0].tolist()) - {-1, int(before[i, 0, i]), int(before[i, 0, 64])}
+                self.assertEqual(set(after[i, 0].tolist()), expected)
+                for j in (i, 64, 65):
+                    owner = int(after[i, 0, j])
+                    for bank, cpu in zip((layer.w13, layer.w2), layer.cache[:2]):
+                        self.assertTrue(torch.equal(bank[0][j].cpu(), cpu[owner]))
+            p.release([1])
+            self.assertEqual(p.slots, 128)
+            self.assertTrue((p.state[:, 0, 125:] == -1).all())
+            p.reserve([32])
+            self.assertTrue(torch.equal(p.state[:, :, :125].cpu(), after))
+        finally:
+            p.release([])
+
     def test_early_stop_and_reuse(self):
         m = self.model
         long = FRANCE * 240

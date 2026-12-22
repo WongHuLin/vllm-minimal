@@ -1,11 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 """One fixed allocation shared by all expert weights and paged KV."""
 import torch
+import triton
+import triton.language as tl
 
 # One page per layer is 2 * 16 * 4 * 128 FP16 values. One INT4 expert
 # occupies 48 such pages in the W13 bank and 24 in the W2 bank.
 UP, DOWN = 48, 24
 PER_SLOT = UP + DOWN
+
+
+@triton.jit(do_not_specialize=["target", "max_slots", "pitch"])
+def _move_tail(storage, moves, target, max_slots, pitch, up: tl.constexpr):
+    # Each program copies one 32 KiB page. Sources are exclusively in the
+    # tail and destinations in the retained prefix, so copies cannot alias.
+    layer, pair, page = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i = (layer * tl.num_programs(1) + pair) * 2
+    dst = tl.load(moves + i + 1)
+    if dst < target:
+        src = tl.load(moves + i)
+        width = tl.where(page < up, up, tl.num_programs(2) - up)
+        offset = tl.where(page < up, page, max_slots * up + page - up)
+        base = storage + layer.to(tl.int64) * pitch + offset * 8192
+        for k in range(0, 8192, 1024):
+            ix = k + tl.arange(0, 1024)
+            tl.store(base + dst * width * 8192 + ix, tl.load(base + src * width * 8192 + ix))
 
 
 class Pool:
@@ -51,18 +70,37 @@ class Pool:
         self.rows = [[] for _ in range(batch)]
         self.peak_pages = 0
 
+    def _shrink(self, states):
+        # Keep MRU experts per layer. Empty slots lose first. With equal
+        # ages, retaining lower physical slots avoids unnecessary copies.
+        target = states.size(2)
+        age = self.state[:, 1].masked_fill(self.state[:, 0] < 0, torch.iinfo(torch.int32).max)
+        order = age.argsort(dim=1, stable=True)
+        count = min(target, self.slots - target)
+        # There are exactly as many surviving tail entries as prefix holes.
+        # Pair them first; any remaining pairs have dst >= target and are ignored.
+        src = order[:, :target].sort(descending=True).values[:, :count]
+        dst = order[:, target:].sort().values[:, :count]
+        mapping = torch.arange(self.slots, device=states.device).repeat(48, 1)
+        mapping.scatter_(1, dst, src)
+        torch.gather(self.state, 2, mapping[:, None, :target].expand_as(states), out=states)
+        words = self.storage.view(torch.int32)
+        moves = torch.stack((src, dst), dim=2)
+        _move_tail[(48, count, PER_SLOT)](words, moves, target, self.max_slots, words.stride(0), UP)
+
     def _resize(self, pages):
         if pages > len(self.order):
             raise ValueError(f"KV requires {pages} pages, pool supports {len(self.order)}")
         missing = max(0, pages - self.base_pages)
         target = self.max_slots - (missing + PER_SLOT - 1) // PER_SLOT
         if target != self.slots:
-            # Copy only retained metadata. A returned KV page contains no
-            # valid expert, even when capacity has returned to 128 slots.
-            keep = min(self.slots, target)
             states = self.buffers[1 - self.index, :, :2 * target].view(48, 2, target)
-            states[:, :, :keep].copy_(self.state[:, :, :keep])
-            states[:, :, keep:].fill_(-1)
+            if target < self.slots:
+                self._shrink(states)
+            else:
+                # Returned KV pages are empty slots until the next expert fill.
+                states[:, :, :self.slots].copy_(self.state)
+                states[:, :, self.slots:].fill_(-1)
             self.index = 1 - self.index
             self.state = states
             self.slots = target
