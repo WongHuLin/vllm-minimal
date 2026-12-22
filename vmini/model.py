@@ -17,23 +17,23 @@ ops = torch.ops.vmini
 
 @triton.jit
 def _project(X, W, Y, M, N: tl.constexpr, K: tl.constexpr):
-    # Keep the same reduction tree across batch sizes.
+    tl.static_assert(N % 64 == 0 and K % 64 == 0)  # Fixed router and LM head widths
     m = tl.program_id(0) * 16 + tl.arange(0, 16)
     n = tl.program_id(1) * 64 + tl.arange(0, 64)
     k = tl.arange(0, 64)
     acc = tl.full((16, 64), 0, tl.float32)
     for j in range(K // 64):
         x = tl.load(X + m[:, None] * K + j * 64 + k[None, :], m[:, None] < M, 0)
-        w = tl.load(W + n[None, :] * K + j * 64 + k[:, None], n[None, :] < N, 0)
+        w = tl.load(W + n[None, :] * K + j * 64 + k[:, None])
         acc = tl.dot(x, w, acc)
-    tl.store(Y + m[:, None] * N + n[None, :], acc, (m[:, None] < M) & (n[None, :] < N))
+    tl.store(Y + m[:, None] * N + n[None, :], acc, m[:, None] < M)
 
 
 def project(x, weight):
     m, k = x.shape
     n = weight.size(0)
     y = x.new_empty((m, n))
-    _project[(triton.cdiv(m, 16), triton.cdiv(n, 64))](x, weight, y, m, n, k, num_warps=4)
+    _project[(triton.cdiv(m, 16), n // 64)](x, weight, y, m, n, k, num_warps=4)
     return y
 
 
@@ -56,19 +56,19 @@ class LLM:
         generation = path / "generation_config.json"
         eos = json.loads(generation.read_text())["eos_token_id"] if generation.exists() else cfg["eos_token_id"]
         self.stop = {eos} if isinstance(eos, int) else set(eos)
-        inv = 1.0 / cfg["rope_theta"] ** (torch.arange(0, 128, 2, device=self.device).float() / 128)
-        phase = torch.outer(torch.arange(self.context, device=self.device).float(), inv)
+        inv = 1.0 / cfg["rope_theta"] ** (torch.arange(0, 128, 2, device=self.device, dtype=torch.float32) / 128)
+        phase = torch.outer(torch.arange(self.context, device=self.device, dtype=torch.float32), inv)
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).half()
 
-    def _step(self, chunks, offsets, pages):
+    def _step(self, chunks, offsets, lengths):
+        pages = self.pool.reserve(lengths)
         sizes = list(map(len, chunks))
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
-        positions = [range(off, off + n) for off, n in zip(offsets, sizes)]
-        lengths = torch.tensor([row.stop for row in positions], dtype=torch.int32, device=self.device)
+        positions = list(map(range, offsets, lengths))
+        lengths = torch.tensor(lengths, dtype=torch.int32, device=self.device)
         pos = torch.tensor(list(chain.from_iterable(positions)), device=self.device)
         stride = pages.size(-1) * 16
-        write = [i * stride + p for i, row in enumerate(positions) for p in row]
-        slots = torch.tensor(write, device=self.device)
+        slots = torch.tensor([i * stride + p for i, row in enumerate(positions) for p in row], device=self.device)
         # Resolve every layer's writes from the same table FA2 reads.
         slots = pages.flatten(1).index_select(1, slots // 16).long() * 16 + slots % 16
         max_q = max(sizes)
@@ -85,8 +85,7 @@ class LLM:
             attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i),
-                        i >= self.pool.first_direct)
+            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i))
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
         return project(x.index_select(0, starts[1:] - 1), self.head)
 
@@ -108,8 +107,7 @@ class LLM:
         try:
             for step in range(max_tokens):
                 lengths = [off + len(row) for off, row in zip(offsets, chunks)]
-                pages = self.pool.reserve(lengths)
-                tokens = self._step(chunks, offsets, pages).argmax(-1).tolist()
+                tokens = self._step(chunks, offsets, lengths).argmax(-1).tolist()
                 for i, token in zip(active, tokens):
                     result[i].append(token)
                 if step + 1 == max_tokens:

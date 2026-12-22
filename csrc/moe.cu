@@ -45,7 +45,7 @@ static auto expert_kernel(bool flat) {
     return flat ? expert_kernel<M, true>() : expert_kernel<M, false>();
 }
 
-TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
+TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& cpu13, const TorchTensor& s13,
                             const TorchTensor& cpu2, const TorchTensor& s2,
                             const TorchTensor& addresses, const TorchTensor& state,

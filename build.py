@@ -57,18 +57,18 @@ def build(vllm, fa2, cutlass, out):
     cache = cache[:cache.index("void swap_blocks(")] + cache[cache.index("namespace vllm {"):]
     (out / "kv.cuh").write_text(cache)
 
-    units = [out / "repack.cu", CSRC / "dense.cu", CSRC / "moe.cu", CSRC / "attention.cu"]
+    includes = {
+        out / "repack.cu": [dense],
+        CSRC / "dense.cu": [dense],
+        CSRC / "moe.cu": [moe, src / "moe"],
+        CSRC / "attention.cu": [fa2, cutlass],
+    }
 
     def compile_one(unit):
         obj = out / (unit.stem + ".o")
-        headers = [src, out, TORCH / "include"]
+        headers = [src, out, TORCH / "include", *includes[unit]]
         flags = ["-DUSE_CUDA", "-DTORCH_TARGET_VERSION=0x020B000000000000ULL"]
-        if unit.stem in ("dense", "repack"):
-            headers.append(dense)
-        if unit.stem == "moe":
-            headers.extend([moe, src / "moe"])
         if unit.stem == "attention":
-            headers.extend([fa2, cutlass])
             flags += ["--use_fast_math", "-DFLASHATTENTION_DISABLE_DROPOUT"]
         print(unit.name, flush=True)
         subprocess.run(["nvcc", "-std=c++17", "-O3", "-arch=sm_86", "-Xcompiler=-fPIC",
@@ -76,8 +76,8 @@ def build(vllm, fa2, cutlass, out):
                         *[f"-I{p}" for p in headers], "-c", unit, "-o", obj], check=True)
         return obj
 
-    with ThreadPoolExecutor(max_workers=len(units)) as pool:
-        objects = list(pool.map(compile_one, units))
+    with ThreadPoolExecutor(max_workers=len(includes)) as pool:
+        objects = list(pool.map(compile_one, includes))
     lib = out / "ops.so"
     subprocess.run(["nvcc", "--shared", *objects, f"-L{TORCH / 'lib'}",
                     "-ltorch_cpu", "-ltorch_cuda", "-lc10", "-lc10_cuda", "-o", lib], check=True)

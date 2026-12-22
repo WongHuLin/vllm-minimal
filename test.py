@@ -44,14 +44,14 @@ class TestGreedy(unittest.TestCase):
         prompt = CODE * 4
         pool.begin(1)
         try:
-            full = model._step([prompt], [0], pool.reserve([len(prompt)]))
+            full = model._step([prompt], [0], [len(prompt)])
         finally:
             pool.release([])
         pool.begin(2)
         try:
-            model._step([FRANCE, prompt[:-1]], [0, 0], pool.reserve([len(FRANCE), len(prompt)-1]))
+            model._step([FRANCE, prompt[:-1]], [0, 0], [len(FRANCE), len(prompt)-1])
             split = model._step([[13], prompt[-1:]], [len(FRANCE), len(prompt)-1],
-                                pool.reserve([len(FRANCE)+1, len(prompt)]))
+                                [len(FRANCE)+1, len(prompt)])
             self.assertTrue(torch.equal(full[0].view(torch.int16), split[1].view(torch.int16)))
         finally:
             pool.release([])
@@ -125,7 +125,7 @@ class TestPool(unittest.TestCase):
             layer = self.model.layers[0]
             x = torch.zeros(1, 2048, dtype=torch.float16, device="cuda")
             gate = torch.arange(128, dtype=torch.float16, device="cuda").view(1, -1)
-            torch.ops.vmini.moe(x, gate, *layer.w13, *layer.w2, *p.layer(0), True)
+            torch.ops.vmini.moe(x, gate, *layer.w13, *layer.w2, *p.layer(0))
             self.assertTrue((p.state[0, 1, 120:] == 0).all())
             self.assertTrue((p.state[0, 1, :120] == 1).all())
             p.reserve([17])

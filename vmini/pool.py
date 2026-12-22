@@ -34,11 +34,11 @@ class Pool:
         self.peak_pages = 0
 
         # Padded per-layer rows keep all native operands 16-byte aligned.
-        self.pitch = (slots + 3) // 4 * 4
-        self.state = torch.full((LAYERS, 2, self.pitch), -2, dtype=torch.int32, device="cuda")
+        pitch = (slots + 3) // 4 * 4
+        self.state = torch.full((LAYERS, 2, pitch), -2, dtype=torch.int32, device="cuda")
         self.state[:, 0, :slots] = torch.arange(slots, device="cuda")
         self.state[:, 1, :slots].zero_()
-        self.units = self.state.new_full((LAYERS, self.pitch, 3), -1)
+        self.units = self.state.new_full((LAYERS, pitch, 3), -1)
         # Preserve contiguous W13 loads initially. Reclaimed slots may use
         # any three units and continue to use explicit unit addressing.
         ids = torch.arange(n, device="cuda", dtype=torch.int32).view(LAYERS, 3 * slots)
@@ -56,7 +56,7 @@ class Pool:
         self.arena.narrow(0, start, data.size(0)).copy_(data)
 
     def layer(self, i):
-        return self.units[i, :self.slots[i]], self.state[i], self.arena
+        return self.units[i, :self.slots[i]], self.state[i], self.arena, i >= self.first_direct
 
     def begin(self, batch):
         if self.rows or torch.cuda.current_stream() != self.stream:
@@ -79,7 +79,7 @@ class Pool:
         rank = score.flip(1).argsort(dim=1, descending=True, stable=True)
         turn = torch.arange(count, device=age.device)
         layer = (self.borrowed + turn) % LAYERS
-        slot = self.pitch - 1 - rank[layer, turn // LAYERS]
+        slot = rank.size(1) - 1 - rank[layer, turn // LAYERS]
         released = self.units[layer, slot].flatten()
         # Compact metadata, never the actual weights.
         state = self.state.clone()
