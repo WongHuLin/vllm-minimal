@@ -37,8 +37,7 @@ class Layer:
 
 
 def pack(get, *names):
-    weights, scales = [], []
-    for name in names:
+    def read(name):
         w, s = get(name + ".qweight"), get(name + ".scales")
         z, g = get(name + ".qzeros"), get(name + ".g_idx")
         k, n = w.shape[0] * 8, w.shape[1]
@@ -47,10 +46,11 @@ def pack(get, *names):
                 or not torch.all(z == 0x77777777) or g.dtype != torch.int32
                 or not torch.equal(g, torch.arange(k, dtype=torch.int32) // 128)):
             raise ValueError(f"Invalid GPTQ layout for {name}")
-        weights.append(w)
-        scales.append(s)
-    w = torch.cat(weights, dim=1).cuda()
-    s = torch.cat(scales, dim=1).cuda()
+        return w, s
+
+    weights, scales = zip(*(read(name) for name in names))
+    w = (weights[0] if len(names) == 1 else torch.cat(weights, dim=1)).cuda()
+    s = (scales[0] if len(names) == 1 else torch.cat(scales, dim=1)).cuda()
     # vLLM Marlin scale permutation transposes each contiguous 8x8 group.
     s = s.view(-1, 8, 8).transpose(1, 2).reshape_as(s)
     return torch.ops.vmini.gptq_marlin_repack(w, w.size(0) * 8, w.size(1), 4, False), s

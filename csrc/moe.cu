@@ -14,7 +14,7 @@ static auto expert_kernel() {
     return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false>;
 }
 
-TorchTensor experts_forward(const TorchTensor& x, TorchTensor& logits,
+TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& w13, const TorchTensor& s13,
                             const TorchTensor& w2, const TorchTensor& s2) {
     const int m = x.size(0), n = m * 8;

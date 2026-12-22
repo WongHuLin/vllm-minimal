@@ -78,8 +78,7 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
             static_cast<uint16_t*>(p.k_ptr), static_cast<uint16_t*>(p.v_ptr), slots.const_data_ptr<int64_t>(),
             kv.stride(1), kv.stride(2), kv.stride(3), k.stride(0), v.stride(0), 4, 128, 16, nullptr, nullptr, 0);
     cuda_check(cudaGetLastError());
-    cuda_check(cudaFuncSetAttribute(paged_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    Traits::kSmemSize));
+    static_assert(Traits::kSmemSize <= 48 * 1024, "Larger tiles require shared memory opt-in");
     dim3 grid((max_q + 63) / 64, batch, 32);
     paged_attention<<<grid, Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
     cuda_check(cudaGetLastError());

@@ -16,23 +16,23 @@ ops = torch.ops.vmini
 
 @triton.jit
 def _project(X, W, Y, M, N: tl.constexpr, K: tl.constexpr):
-    # Keep the same reduction tree across batch sizes.
+    tl.static_assert(N % 64 == 0 and K % 64 == 0)  # Fixed router and LM head widths
     m = tl.program_id(0) * 16 + tl.arange(0, 16)
     n = tl.program_id(1) * 64 + tl.arange(0, 64)
     k = tl.arange(0, 64)
     acc = tl.full((16, 64), 0, tl.float32)
     for j in range(K // 64):
         x = tl.load(X + m[:, None] * K + j * 64 + k[None, :], m[:, None] < M, 0)
-        w = tl.load(W + n[None, :] * K + j * 64 + k[:, None], n[None, :] < N, 0)
+        w = tl.load(W + n[None, :] * K + j * 64 + k[:, None])
         acc = tl.dot(x, w, acc)
-    tl.store(Y + m[:, None] * N + n[None, :], acc, (m[:, None] < M) & (n[None, :] < N))
+    tl.store(Y + m[:, None] * N + n[None, :], acc, m[:, None] < M)
 
 
 def project(x, weight):
     m, k = x.shape
     n = weight.size(0)
     y = x.new_empty((m, n))
-    _project[(triton.cdiv(m, 16), triton.cdiv(n, 64))](x, weight, y, m, n, k, num_warps=4)
+    _project[(triton.cdiv(m, 16), n // 64)](x, weight, y, m, n, k, num_warps=4)
     return y
 
 
@@ -52,8 +52,8 @@ class LLM:
         generation = path / "generation_config.json"
         eos = json.loads(generation.read_text())["eos_token_id"] if generation.exists() else cfg["eos_token_id"]
         self.stop = {eos} if isinstance(eos, int) else set(eos)
-        inv = 1.0 / cfg["rope_theta"] ** (torch.arange(0, 128, 2, device=self.device).float() / 128)
-        phase = torch.outer(torch.arange(self.context, device=self.device).float(), inv)
+        inv = 1.0 / cfg["rope_theta"] ** (torch.arange(0, 128, 2, device=self.device, dtype=torch.float32) / 128)
+        phase = torch.outer(torch.arange(self.context, device=self.device, dtype=torch.float32), inv)
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).half()
 
     def _step(self, chunks, offsets, pages, cache):
@@ -63,8 +63,7 @@ class LLM:
         lengths = torch.tensor([row.stop for row in positions], dtype=torch.int32, device=self.device)
         pos = torch.tensor(list(chain.from_iterable(positions)), device=self.device)
         stride = pages.size(-1) * 16
-        write = [i * stride + p for i, row in enumerate(positions) for p in row]
-        slots = torch.tensor(write, device=self.device)
+        slots = torch.tensor([i * stride + p for i, row in enumerate(positions) for p in row], device=self.device)
         max_q = max(sizes)
         ids = torch.tensor(list(chain.from_iterable(chunks)), device=self.device)
         residual = self.embedding[ids]

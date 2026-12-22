@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <cuda_runtime.h>
 #include <cub/block/block_scan.cuh>
-#include <cstdint>
 
 namespace {
 constexpr int experts = 128;
@@ -19,7 +18,7 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
     for (int i = pos; i < capacity; i += gridDim.x * tile)
         sorted[i] = n;
     __syncthreads();
-    int expert = pos < n ? static_cast<int>(ids[pos]) : experts;
+    int expert = pos < n ? ids[pos] : experts;
     int lane = t % 32;
     unsigned mask = __match_any_sync(0xffffffffu, expert);
     if (lane == __ffs(mask) - 1)
@@ -62,7 +61,7 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
                              int* sorted, int* owners, int block_size) {
     int pos = blockIdx.x * tile + threadIdx.x;
     if (pos >= n) return;
-    int expert = static_cast<int>(ids[pos]);
+    int expert = ids[pos];
     int dest = counts[blockIdx.x * experts + expert] + ranks[pos];
     sorted[dest] = pos;
     if (dest % block_size == 0)
