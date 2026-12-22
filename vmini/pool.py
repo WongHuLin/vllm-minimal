@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Global LRU over packed experts. One unit holds 24 layers of one KV page."""
+"""Round-robin lending across layers, LRU within each layer. One unit holds 24 layers of one KV page."""
 import torch
 
 LAYERS = 48
@@ -27,8 +27,7 @@ class Pool:
         self.cache = kv.expand(LAYERS, *kv.shape)
         self.free = torch.arange(n, len(self.storage), device="cuda", dtype=torch.int32)
         self.pairs = self.free[:0].view(0, 2)
-        self.loans = []
-        self.step = 0
+        self.borrowed = 0
         self.rows = []
         self.pages = None
         self.used = self.peak_pages = 0
@@ -57,10 +56,13 @@ class Pool:
         self.rows = [[] for _ in range(batch)]
         self.peak_pages = 0
 
-    def _commit(self, units, state, counts, loans):
+    def _commit(self, units, state, borrowed):
+        # Outstanding loans are the prefix of the sequence 0..47, 0..47, ...
+        rounds, extra = divmod(borrowed, LAYERS)
+        counts = [self.max_slots - rounds - (i < extra) for i in range(LAYERS)]
         up, down = units[:, :, :2].contiguous(), units[:, :, 2:].contiguous()
         views = [(up[i, :n], down[i, :n], state[i]) for i, n in enumerate(counts)]
-        self.units, self.state, self.slots, self.loans = units, state, counts, loans
+        self.units, self.state, self.slots, self.borrowed = units, state, counts, borrowed
         self.up, self.down = up, down
         for layer, (a, b, meta) in zip(self.layers, views):
             layer.w13 = a, layer.w13[1]
@@ -68,25 +70,15 @@ class Pool:
             layer.cache = (*layer.cache[:2], meta, self.arena)
 
     def _borrow(self, count):
-        # -2 is outside the live prefix, -1 is a returned, still empty slot.
+        # In each layer take empty slots first, then the oldest. Break ties
+        # by higher slot number. Padding has age -2 and is never eligible.
         owner, age = self.state.unbind(1)
-        score = age.masked_fill(owner == -1, 1000000001)
-        # Protect exactly one MRU slot per layer for multi-wave execution.
-        protect = score.masked_fill(owner == -2, 1000000002).argmin(1, keepdim=True)
-        score.scatter_(1, protect, -3)
-        # Break ties by decreasing slot then increasing layer, spreading cold starts.
-        ranked = score.flip(1).T.flatten().argsort(descending=True, stable=True)[:count]
-        layer, slot = ranked % LAYERS, self.pitch - 1 - ranked // LAYERS
+        score = age.masked_fill(owner == -1, torch.iinfo(age.dtype).max)
+        rank = score.flip(1).argsort(dim=1, descending=True, stable=True)
+        turn = torch.arange(count, device=age.device)
+        layer = (self.borrowed + turn) % LAYERS
+        slot = self.pitch - 1 - rank[layer, turn // LAYERS]
         released = self.units[layer, slot].flatten()
-        counts, loans = self.slots.copy(), self.loans.copy()
-        # Rank loans across different borrow steps by last use, not raw age.
-        # Only selected layer IDs and ages are read back at a resize.
-        selected = torch.stack((layer, score[layer, slot]), dim=1)
-        for i, idle in selected.tolist():
-            counts[i] -= 1
-            last = -float("inf") if idle > 1000000000 else self.step - idle
-            loans.append((last, i))
-        loans.sort(key=lambda item: item[0])
         # Compact metadata, never the actual weights.
         state = self.state.clone()
         state[layer, :, slot] = -2
@@ -95,25 +87,22 @@ class Pool:
         units = self.units.gather(1, order[:, :, None].expand_as(self.units))
         units.masked_fill_((state[:, 0] == -2).unsqueeze(2), -1)
         free = torch.cat((self.free, released))
-        self._commit(units, state, counts, loans)
+        self._commit(units, state, self.borrowed + count)
         self.free = free
 
     def _give_back(self, free):
-        count = min(len(self.loans), free.numel() // 3)
+        count = min(self.borrowed, free.numel() // 3)
         if count:
-            counts = self.slots.copy()
-            # Return capacity to the donors with the most recent use first.
-            dest = []
-            for _, i in reversed(self.loans[-count:]):
-                dest.append((i, counts[i]))
-                counts[i] += 1
-            layer, slot = torch.tensor(dest, device=free.device).unbind(1)
+            # Undo the most recent turns first, including across round boundaries.
+            turn = self.borrowed - 1 - torch.arange(count, device=free.device)
+            layer = turn % LAYERS
+            slot = self.max_slots - 1 - turn // LAYERS
             state, units = self.state.clone(), self.units.clone()
             # Any three idle units can form a new slot, regardless of origin.
             state[layer, :, slot] = -1
             units[layer, slot] = free[:3 * count].view(count, 3)
             free = free[3 * count:]
-            self._commit(units, state, counts, self.loans[:-count])
+            self._commit(units, state, self.borrowed - count)
         self.free = free
 
     def reserve(self, lengths):
@@ -148,7 +137,6 @@ class Pool:
             offset = torch.arange(HALF, dtype=torch.int32, device=ids.device)
             pages = units[:, None, :] * HALF + offset[None, :, None]
             self.pages = pages.reshape(LAYERS, -1)[:, :size].view(LAYERS, -1, width)
-        self.step += 1
         return self.pages
 
     def release(self, keep):

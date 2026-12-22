@@ -91,7 +91,7 @@ class TestPool(unittest.TestCase):
         cls.model = LLM(os.environ["MODEL"], kv_base_pages=1)
 
     @torch.inference_mode()
-    def test_global_lru_and_reuse(self):
+    def test_round_robin_lru_and_reuse(self):
         p = self.model.pool
         gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
         x = torch.randn(16, 2048, dtype=torch.float16, device="cuda")
@@ -102,37 +102,53 @@ class TestPool(unittest.TestCase):
         # Activate every expert to fill any empty slots from previous tests.
         for i in range(48):
             run(i)
-        ref = run(7)
-        p.state[7, 1, 4] = 20
-        p.state[32, 1, 3] = 10
+        ref = run(1)
+        p.state[0, 1, 4] = 20
+        p.state[32, 1, 3] = 100  # older, but not its turn
         p.state[1, 1, 6] = 30
         old = p.units.clone()
         p.begin(3)
         try:
             p.reserve([1, 1, 1])  # one base page, two borrowed slots
-            self.assertEqual((p.slots[1], p.slots[7], p.slots[32]), (127, 127, 128))
-            self.assertEqual(p.pairs[1:].flatten().tolist(), [*old[1, 6].tolist(), old[7, 4, 0].item()])
+            self.assertEqual(p.slots, [127] * 2 + [128] * 46)
+            self.assertEqual(p.pairs[1:].flatten().tolist(), [*old[0, 4].tolist(), old[1, 6, 0].item()])
             self.assertEqual(len(p.free), 2)
             p.reserve([17, 1, 1])
-            self.assertEqual((len(p.loans), len(p.free)), (2, 0))
-            # A new, colder victim must not win the next return.
-            p.state[32, 1, 3] = 50
+            self.assertEqual((p.borrowed, len(p.free)), (2, 0))
             p.reserve([33, 1, 1])
-            self.assertEqual(p.slots[32], 127)
+            self.assertEqual(p.slots, [127] * 3 + [128] * 45)
             live = p.pairs.flatten().long()
             p.storage[live] = 37
-            self.assertTrue(torch.equal(ref.view(torch.int16), run(7).view(torch.int16)))
+            self.assertTrue(torch.equal(ref.view(torch.int16), run(1).view(torch.int16)))
             self.assertTrue((p.storage[live] == 37).all())
             keep = p.pairs[1:3].clone()
             p.release([1, 2])
             self.assertTrue(torch.equal(p.pairs, keep))
-            self.assertEqual((p.slots[1], p.slots[7], p.slots[32]), (128, 128, 127))
-            self.assertEqual(p.state[7, 0, 127].item(), -1)
-            self.assertTrue(torch.equal(ref.view(torch.int16), run(7).view(torch.int16)))
+            self.assertEqual(p.slots, [127] + [128] * 47)
+            self.assertEqual(p.state[1, 0, 127].item(), -1)
+            self.assertTrue(torch.equal(ref.view(torch.int16), run(1).view(torch.int16)))
             self.assertTrue((p.storage[keep.flatten().long()] == 37).all())
             all_units = torch.cat((p.units[p.state[:, 0] != -2].flatten(), keep.flatten(), p.free))
             self.assertEqual(all_units.unique().numel(), len(p.storage))
             self.assertEqual(all_units.numel(), len(p.storage))
+        finally:
+            p.release([])
+
+    @torch.inference_mode()
+    def test_round_boundary(self):
+        p = self.model.pool
+        p.begin(2)
+        try:
+            p.reserve([48 * 16, 24 * 16])  # 71 pages above base, 48 slots
+            self.assertEqual(p.slots, [127] * 48)
+            p.reserve([48 * 16, 26 * 16])  # start a second round
+            self.assertEqual(p.slots, [126] + [127] * 47)
+            p.release([0])  # reverse across the round boundary
+            self.assertEqual(p.slots, [127] * 32 + [128] * 16)
+            p.reserve([49 * 16])
+            self.assertEqual(p.slots, [127] * 32 + [128] * 16)
+            p.reserve([50 * 16])
+            self.assertEqual(p.slots, [127] * 33 + [128] * 15)
         finally:
             p.release([])
 
