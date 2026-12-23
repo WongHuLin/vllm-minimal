@@ -41,7 +41,7 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
 // One entry per logical expert, with wave boundaries in padded row units.
 struct Plan {
     int begin[experts + 1], owner[experts], load[experts];
-    int hits, active;
+    int hits, active, split[3];
 };
 
 __device__ int rank_key(const int* keys, int i, int count) {
@@ -122,6 +122,13 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
     Scan(scratch).ExclusiveSum(offsets[e], base, end);
     __syncthreads();
     offsets[e] = base;
+    if (!direct) {
+        if (e == plan->hits) plan->split[1] = base;
+        if (!e) {
+            plan->split[0] = 0;
+            plan->split[2] = end;
+        }
+    }
     if (e % slots == 0) plan->begin[e / slots] = base;
     if (!e) plan->begin[(experts + slots - 1) / slots] = end;
     __syncthreads();

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from MoE Infer's invariant MoE launcher. Each route keeps its ID.
 #define MARLIN_NAMESPACE_NAME mini_moe
+#include "dma.cuh"
 #include "moe.h"
 #include "common.h"
 #include "align.cuh"
+#include "stage.cuh"
 #include "routing.cuh"
 #include "sum.cuh"
 #include "silu.cuh"
@@ -45,11 +47,12 @@ static auto expert_kernel(bool flat) {
     return flat ? expert_kernel<M, true>() : expert_kernel<M, false>();
 }
 
-TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
+static TorchTensor run_moe(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& cpu13, const TorchTensor& s13,
                             const TorchTensor& cpu2, const TorchTensor& s2,
                             const TorchTensor& addresses, const TorchTensor& state,
-                            const TorchTensor& arena, bool direct) {
+                            const TorchTensor& arena, bool direct, int* counters,
+                            unsigned wait_ns, unsigned delay_ns, bool serial) {
     const int m = x.size(0), n = m * 8;
     STD_TORCH_CHECK(m > 0 && m <= 16384, "Invalid MoE row count");
     check(x, x, ScalarType::Half, {m, 2048});
@@ -75,7 +78,9 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     const int capacity = n + experts * (block_size - 1);
     const int blocks = (capacity + block_size - 1) / block_size;
     const int work = n + experts * ((n + tile - 1) / tile);
-    auto tmp = make(1, capacity + blocks + sizeof(Plan) / sizeof(int) + work, ScalarType::Int);
+    const bool dma = counters && !direct;
+    int extra = dma ? 2 * (pitch + experts) : 0;
+    auto tmp = make(1, capacity + blocks + sizeof(Plan) / sizeof(int) + work + extra, ScalarType::Int);
     auto rows = tmp.mutable_data_ptr<int>();
     auto owners = rows + capacity;
     auto plan = reinterpret_cast<Plan*>(owners + blocks);
@@ -89,45 +94,103 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     const int smem = block_size * 16 + marlin_smem(block_size);
     auto bank = static_cast<int4*>(arena.mutable_data_ptr());
     const int num_units = arena.size(0), limit = std::min(experts, n);
-    auto gemm = [&](const TorchTensor& a, const TorchTensor& s, TorchTensor& y,
-                    int width, int k, const int4* host, bool down) {
-        // W2 is one unit. Only untouched W13 banks guarantee adjacent units.
-        const bool flat = direct || down;
-        auto kernel = block_size == 48 ? expert_kernel<3>(flat)
-                    : block_size == 32 ? expert_kernel<2>(flat) : expert_kernel<1>(flat);
-        // Each slot contains two W13 unit IDs followed by one W2 unit ID.
-        auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
-        for (int first = 0; first < limit; first += slots) {
-            if (!direct) {
-                dim3 grid(32, std::min(8, slots));
-                fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + slots,
-                                                    width * k / 32, units, num_units);
-                cuda_check(cudaGetLastError());
-            }
-            kernel<<<144, 128, smem, stream>>>(
-                static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units,
-                static_cast<int4*>(y.mutable_data_ptr()), nullptr, nullptr, nullptr,
-                static_cast<const int4*>(s.const_data_ptr()), nullptr, nullptr,
-                rows, owners, plan->begin + first / slots, weights.const_data_ptr<float>(), down ? 1 : 8, down,
-                down ? n : m, width, k, nullptr, false, false, true);
-            cuda_check(cudaGetLastError());
-        }
-    };
     auto gate_up = make(n, 1536, ScalarType::Half);
     auto act = make(n, 768, ScalarType::Half);
     auto routed = make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
+    int* current = state.mutable_data_ptr<int>();
+    int* work_ptr = reinterpret_cast<int*>(plan + 1);
+    int* next = dma ? work_ptr + work : current;
+    int* ready = dma ? next + 2 * pitch : nullptr;
+    size_t state_bytes = 2 * pitch * sizeof(int);
+    if (dma) {
+        cuda_check(cudaMemcpyAsync(next, current, state_bytes, cudaMemcpyDeviceToDevice, stream));
+        // A fresh flag array per call, reset before stage.describe synchronizes.
+        cuda_check(cudaMemsetAsync(ready, 0, 2 * experts * sizeof(int), stream));
+    }
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size));
-    gemm(x, s13, gate_up, 1536, 2048, host13, false);
+                          work_ptr, slots, next, pitch, direct, block_size));
+    Stage stage;
+    if (dma) stage.describe(stream, plan, addresses.const_data_ptr<int>(), slots, num_units);
+    const bool staged = stage.transfer != nullptr;
+
     using Half = c10::Half;
-    using Pair = vllm::PackedTypeConverter<Half>::Type;
-    vllm::act_and_mul_kernel<Half, Pair, vllm::silu_kernel<Half>, vllm::packed_silu_kernel<Pair>,
-                             true, true, false><<<n, 768 / 8, 0, stream>>>(
-        static_cast<Half*>(act.mutable_data_ptr()), static_cast<const Half*>(gate_up.const_data_ptr()),
-        768, 0.f, 1.f, 0.f);
-    cuda_check(cudaGetLastError());
-    gemm(act, s2, routed, 2048, 768, host2, true);
+    auto compute = [&](int phase, int begin, int end) {
+        auto gemm = [&](const TorchTensor& a, const TorchTensor& s, TorchTensor& out,
+                        int width, int k, const int4* host, bool down) {
+            const bool flat = direct || down;
+            auto kernel = block_size == 48 ? expert_kernel<3>(flat)
+                        : block_size == 32 ? expert_kernel<2>(flat) : expert_kernel<1>(flat);
+            auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
+            Fetch fetch{};
+            if (staged && phase)
+                fetch = {host, ready + (down ? experts : 0), counters + 2 * down, wait_ns};
+            for (int first = 0; first < limit; first += slots) {
+                if (!staged && !direct) {
+                    dim3 grid(32, std::min(8, slots));
+                    fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + slots,
+                                                        width * k / 32, units, num_units);
+                    cuda_check(cudaGetLastError());
+                }
+                const int* bounds = staged ? plan->split + phase : plan->begin + first / slots;
+                kernel<<<144, 128, smem, stream>>>(
+                    static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units, fetch,
+                    static_cast<int4*>(out.mutable_data_ptr()), nullptr, nullptr, nullptr,
+                    static_cast<const int4*>(s.const_data_ptr()), nullptr, nullptr,
+                    rows, owners, bounds, weights.const_data_ptr<float>(), down ? 1 : 8, down,
+                    down ? n : m, width, k, nullptr, false, false, true);
+                cuda_check(cudaGetLastError());
+                if (staged) break;
+            }
+        };
+        gemm(x, s13, gate_up, 1536, 2048, host13, false);
+        using Pair = vllm::PackedTypeConverter<Half>::Type;
+        vllm::act_and_mul_kernel<Half, Pair, vllm::silu_kernel<Half>, vllm::packed_silu_kernel<Pair>,
+                                 true, true, false><<<end - begin, 768 / 8, 0, stream>>>(
+            static_cast<Half*>(act.mutable_data_ptr()), static_cast<const Half*>(gate_up.const_data_ptr()),
+            768, 0.f, 1.f, 0.f, staged ? rows + begin : nullptr, n);
+        cuda_check(cudaGetLastError());
+        gemm(act, s2, routed, 2048, 768, host2, true);
+    };
+    if (staged) {
+        auto& desc = stage.plan;
+        invalidate<<<1, experts, 0, stream>>>(plan, current);
+        cuda_check(cudaGetLastError());
+        if (delay_ns) {
+            inject_delay<<<1, 1, 0, stage.transfer>>>(delay_ns);
+            cuda_check(cudaGetLastError());
+        }
+        const int first_end = std::min(desc.active, slots);
+        for (int part = 0; part < 2; ++part) {
+            for (int rank = desc.hits; rank < first_end; ++rank) {
+                stage.enqueue(rank, part, bank, (part ? cpu2 : cpu13).const_data_ptr(), ready);
+                if (!serial && !part && rank == desc.hits && desc.hits)
+                    compute(0, 0, desc.split[1]);
+            }
+        }
+        if (serial) {
+            cuda_check(cudaStreamSynchronize(stage.transfer));
+            if (desc.hits) compute(0, 0, desc.split[1]);
+        }
+        if (stage.resident_done) {
+            // The remaining destinations held hits. Wait only on the DMA
+            // stream, after *both* resident projections have used those slots.
+            cuda_check(cudaEventRecord(stage.resident_done, stream));
+            cuda_check(cudaStreamWaitEvent(stage.transfer, stage.resident_done, 0));
+            for (int part = 0; part < 2; ++part)
+                for (int rank = slots; rank < desc.active; ++rank)
+                    stage.enqueue(rank, part, bank, (part ? cpu2 : cpu13).const_data_ptr(), ready);
+            if (serial) cuda_check(cudaStreamSynchronize(stage.transfer));
+        }
+        compute(1, desc.split[1], desc.split[2]);
+        // Even a timed-out CTA may not expose a half-filled slot to its successor.
+        cuda_check(cudaStreamSynchronize(stage.transfer));
+    } else {
+        // If a wave would overwrite a resident expert, keep the original wave fences.
+        compute(0, 0, n);
+    }
+    if (dma)
+        cuda_check(cudaMemcpyAsync(current, next, state_bytes, cudaMemcpyDeviceToDevice, stream));
     vllm::moe::moe_sum_vec_kernel<Half, int, 8, false><<<m, 256, 0, stream>>>(
         static_cast<Half*>(y.mutable_data_ptr()), static_cast<const Half*>(routed.const_data_ptr()),
         m, 2048, 8 * 2048, 2048, nullptr, nullptr, 0, 0);
@@ -135,11 +198,37 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     return y;
 }
 
+TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
+                            const TorchTensor& cpu13, const TorchTensor& s13,
+                            const TorchTensor& cpu2, const TorchTensor& s2,
+                            const TorchTensor& addresses, const TorchTensor& state,
+                            const TorchTensor& arena, bool direct) {
+    return run_moe(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct,
+                   nullptr, 0, 0, false);
+}
+
+TorchTensor experts_dma(const TorchTensor& x, const TorchTensor& logits,
+                        const TorchTensor& cpu13, const TorchTensor& s13,
+                        const TorchTensor& cpu2, const TorchTensor& s2,
+                        const TorchTensor& addresses, const TorchTensor& state,
+                        const TorchTensor& arena, bool direct, const TorchTensor& stats,
+                        int64_t wait_ns, int64_t delay_ns, bool serial) {
+    check(stats, x, ScalarType::Int, {4});
+    STD_TORCH_CHECK(wait_ns >= 0 && wait_ns <= 50000000 && delay_ns >= 0 && delay_ns <= 50000000,
+                    "Invalid DMA timing controls");
+    return run_moe(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct,
+                   stats.mutable_data_ptr<int>(), wait_ns, delay_ns, serial);
+}
+
 STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("moe_dma(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
+          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct, Tensor(c!) stats, "
+          "int wait_ns=1000000, int delay_ns=0, bool serial=False) -> Tensor");
     m.def("moe(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
           "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct=False) -> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
+    m.impl("moe_dma", TORCH_BOX(&experts_dma));
     m.impl("moe", TORCH_BOX(&experts_forward));
 }

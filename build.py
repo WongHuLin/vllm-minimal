@@ -50,7 +50,16 @@ def build(vllm, fa2, cutlass, out):
     (out / "rope.cuh").write_text(templates("pos_encoding_kernels", "void rotary_embedding_kernel("))
     (out / "routing.cuh").write_text(templates("moe/topk_softmax_kernels", "void topkGatingLauncherHelper(", 2))
     (out / "sum.cuh").write_text(templates("moe/moe_align_sum_kernels", "void moe_sum_vec_kernel(", 2))
-    (out / "silu.cuh").write_text(templates("activation_kernels", "packed_silu_kernel("))
+    # Select the original route for each hit/miss tile, without changing
+    # upstream packed SiLU arithmetic or the output order.
+    silu = templates("activation_kernels", "packed_silu_kernel(")
+    sig = "const float alpha, const float beta) {\n  const int64_t token_idx = blockIdx.x;"
+    assert sig in silu
+    silu = silu.replace(sig, """const float alpha, const float beta,
+    const int* sorted, int routes) {
+  const int64_t token_idx = sorted ? sorted[blockIdx.x] : blockIdx.x;
+  if (token_idx >= routes) return;""", 1)
+    (out / "silu.cuh").write_text(silu)
     cache = templates("cache_kernels", "void reshape_and_cache_flash_kernel(")
     # Skip the block-swap host functions before the first kernel namespace.
     cache = cache.replace('#include "concat_mla_q.cuh"', '')
@@ -80,7 +89,7 @@ def build(vllm, fa2, cutlass, out):
         objects = list(pool.map(compile_one, includes))
     lib = out / "ops.so"
     subprocess.run(["nvcc", "--shared", *objects, f"-L{TORCH / 'lib'}",
-                    "-ltorch_cpu", "-ltorch_cuda", "-lc10", "-lc10_cuda", "-o", lib], check=True)
+                    "-ltorch_cpu", "-ltorch_cuda", "-lc10", "-lc10_cuda", "-lcuda", "-o", lib], check=True)
     lib.replace(ROOT / "vmini/ops.so")
 
 
