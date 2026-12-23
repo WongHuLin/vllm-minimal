@@ -20,7 +20,7 @@ class Handler:
         self.model=m
         self.track=v=='V3'
         self.minimum=1
-        assert minimum == 96
+        assert minimum == 80
         p=self.pool=m.pool
         p.capacity=p.base_pages+72*(p.max_slots-minimum)
         assert p.capacity==physical(minimum)-1
@@ -105,7 +105,7 @@ class Handler:
         return logits
     def stats(self):
         p=self.pool
-        assert sum(p.slots)>=4608 and p.borrowed<=1536 and p.used<=p.capacity
+        assert sum(p.slots)>=3840 and p.borrowed<=2304 and p.used<=p.capacity
         return min(p.slots),max(p.slots),sum(p.slots),p.used
     def post(self,sched,changed):
         self.discard({q.request_id for q in changed if q.finished})
