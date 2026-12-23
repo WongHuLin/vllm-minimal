@@ -49,3 +49,39 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 ## 单 token GQA
 
 批内每条请求只有一个查询位置时，FA2 将共享同一个 KV 头的 8 个查询头放在同一个线程块内。输入和输出按原步长寻址，无需转置拷贝。每组使用该请求实际的 KV 长度，包含刚写入的位置。多 token 及混合长度批次继续使用原有的因果掩码。
+
+## V4 / 02 · CPU 处理单层缺失专家
+
+实验基线为 2a9a30e。此分支提供显式单层算子，默认 GPU 调用、请求调度与 Attention 保持原状。只验证了 SM86、Intel Xeon 8488C、Qwen3-30B-A3B-GPTQ-Int4 对称分组 128、有限 FP16 输入及中间值不溢出的情形。CPU 额外使用 Intel oneAPI icpx 2025.1，默认路径见 build.py。按上面的构建命令生成同目录的 ops.so 和 cpu.so，勿混用其他版本。
+
+在同一个线程、同一个 CUDA 流里使用。模型已有的锁页权重、GPU scale 和 768 KiB 单元保持不变。调用前按相同的 checkpoint 和层编号生成 CPU 布局。每层增加 306 MiB 主存，每个 CPU 专家包括只读 scale 副本与指数元数据。CPU 团队额外使用约 1 MiB 锁页激活缓冲。CPU 上限是本次请求可用的展开路由数，不能代替按设备测量的延迟预算。
+
+```python
+from safetensors import safe_open
+from vmini.cpu_experts import CPUExperts, pack_experts
+
+with safe_open(checkpoint, framework="pt", device="cpu") as f:
+    packed = pack_experts(f.get_tensor, layer_id)
+
+allow = torch.ones(128, dtype=torch.int32, device=x.device)
+with CPUExperts(first_cpu=48, sibling_offset=96) as team:
+    y, routed, stats = team.forward(
+        x, gate_logits, model.layers[layer_id], model.pool.layer(layer_id),
+        packed, allow, limit=12, profile=False,
+    )
+```
+
+- 适用于 1–32 个 token、0–128 条 CPU 路由。超过此范围时调用原 GPU 算子。allow 标记可在 CPU 执行的专家，设备端先排除命中，再按专家 ID 顺序整组分配。放不下的组保留原 GPU 路径。CPU 组不占用 GPU expert slot，也不回填。
+- GPU 写入锁页工作区后先提交剩余的 Marlin 计算。CPU 只等待输入就绪事件，使用 acc12 精确累加和由本机 GPU SiLU 生成的查找表。GPU 按原路由下标读取 CPU 结果并做 FP16 权重乘，最后使用原有八路归约。返回的 routed 已加权，统计依次为实际 CPU 路数、CPU 用时、选择与输入用时、返回与归位用时，单位微秒。后两项需 profile=True 才会计时并额外同步，不能与异步 GPU 时间简单相加。
+- 团队使用连续 32 个物理核。sibling_offset=0 时每核一个线程，96 时包含测试机 SMT 兄弟线程。调用线程固定在最后一个核，退出上下文时恢复亲和性并停止自旋工作线程。其他拓扑应按实际 CPU 编号设置。
+
+单层验证在独占测试卡上依次运行两个独立的 Python 进程。GPU_REFERENCE 指向未修改的原 V3 二进制。脚本读取下标 23 的单层权重，使用固定种子的合成激活和路由。无请求生成。--cold 旋转 64 个不同主存区的权重副本，增加约 1.8 GiB 已写主存。对照回填每次都重置初始槽位，重置不进入计时，结果不代表真实服务吞吐。
+
+```bash
+mkdir -p "$OUT"
+numactl --physcpubind=48-79,144-175 --membind=1 python -B test_cpu.py --output "$OUT" --reference --lib "$GPU_REFERENCE"
+numactl --physcpubind=48-79,144-175 --membind=1 python -B test_cpu.py --output "$OUT" --cold --smt-offset 96
+numactl --physcpubind=48-79,144-175 --membind=1 python -B test_cpu.py --output "$OUT" --smt-offset 0
+```
+
+精确 CPU 算术来自原项目 experiments/hetero 的 cpu.cpp、ampere.h，依次套用 cpu32.patch、cpu32_span.patch、cpu32_acc12.patch。保留 acc12 的 ampere.h 原始散列 caa99f57025cd916eb8b383a13cedee040c23b740c8972a6fb5ef5913408beb2。CPU 入口仅保留 W4 精确路径和单 NUMA 节点。

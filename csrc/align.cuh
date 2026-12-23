@@ -135,6 +135,7 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
     int pos = blockIdx.x * tile + threadIdx.x;
     if (pos >= n) return;
     int expert = ids[pos];
+    if (expert == experts) return; // CPU job, joined at pos after W2.
     int dest = counts[blockIdx.x * experts + expert] + ranks[pos];
     sorted[dest] = pos;
     if (dest % block_size == 0)
