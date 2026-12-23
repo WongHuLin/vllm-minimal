@@ -12,12 +12,12 @@ def setup(model, handler):
     # The calling thread is pinned to the last CPU worker. Put only the
     # background reference hasher on a separate core on the same NUMA node.
     import capture, functools
-    helper = 80 if os.environ['ARM']=='cpu' else 63
+    first = int(os.environ.get('V4_CPU_FIRST', '48'))
+    helper = 80 if first == 48 else 63
     capture.ThreadPoolExecutor=functools.partial(capture.ThreadPoolExecutor,
         initializer=os.sched_setaffinity,initargs=(0,{helper}))
     print('SHA helper affinity',helper,flush=True)
     path = Path(os.environ['MODEL']) / 'model.safetensors'
-    first = int(os.environ.get('V4_CPU_FIRST', '48'))
     sibling = int(os.environ.get('V4_SMT_OFFSET', '96'))
     assert model is handler.model and model.ctrl is handler and handler.track
     assert len(model.layers) == 48 and handler.miss.shape[1] == 48

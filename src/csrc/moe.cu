@@ -8,6 +8,7 @@
 #include "sum.cuh"
 #include "silu.cuh"
 #include "cpu_bridge.cuh"
+#include "decode.cuh"
 
 // Each missing expert is read once per matrix, even for a long prefill.
 __global__ void fill_slots(const int4* host, int4* cache, const Plan* plan, int first, int last,
@@ -36,14 +37,17 @@ static const int4* mapped(const TorchTensor& host, int k, int n) {
     return static_cast<const int4*>(ptr);
 }
 
-template<int M, bool Flat>
+template<int M, bool Flat, bool MayRead=true>
 static auto expert_kernel() {
     constexpr auto fp16 = vllm::kFloat16.id();
-    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false, Flat>;
+    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false, Flat, MayRead>;
 }
 
 template<int M>
-static auto expert_kernel(bool flat) {
+static auto expert_kernel(bool flat, bool hot) {
+    if constexpr (M==1) {
+        if (hot) return flat ? expert_kernel<M, true, false>() : expert_kernel<M, false, false>();
+    }
     return flat ? expert_kernel<M, true>() : expert_kernel<M, false>();
 }
 
@@ -114,6 +118,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     int *miss = nullptr, *counters = nullptr;
     float* active_heat = nullptr;
     int active_batch = 0;
+    const bool decode = observer && m <= 32 && observer->starts.size(0) == m+1;
     if (observer) {
         const auto& o = *observer;
         int batch = o.starts.size(0)-1;
@@ -126,7 +131,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         check(o.counters, x, ScalarType::Int, {6});
         active_batch = batch;
         active_heat = o.heat.mutable_data_ptr<float>() + o.layer*batch*128;
-        observe<<<batch,128,0,stream>>>(ids.const_data_ptr<int>(), o.starts.const_data_ptr<int>(),
+        if (!decode) observe<<<batch,128,0,stream>>>(ids.const_data_ptr<int>(), o.starts.const_data_ptr<int>(),
             o.heat.mutable_data_ptr<float>() + o.layer*batch*128, o.last.mutable_data_ptr<int>() + o.layer*128, o.step);
         cuda_check(cudaGetLastError());
         miss = o.miss.mutable_data_ptr<int>() + o.step*48 + o.layer;
@@ -135,7 +140,21 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto gate_up = make(n, 1536, ScalarType::Half);
     auto jobs = split ? make(1, 129 * 2, ScalarType::Int) : ids;
     auto list = static_cast<int2*>(jobs.mutable_data_ptr());
-    if (split) split->submit(x, ids.mutable_data_ptr<int>(), state.const_data_ptr<int>(), slots, list,
+    if (decode) {
+        auto compact = split ? compact_decode<true> : compact_decode<false>;
+        compact<<<1, experts, 0, stream>>>(ids.const_data_ptr<int>(),m,slots,pitch,
+            state.mutable_data_ptr<int>(),active_heat,
+            observer->last.mutable_data_ptr<int>()+observer->layer*experts,
+            observer->step,miss,counters,split?split->allow.const_data_ptr<int>():nullptr,
+            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan);
+        cuda_check(cudaGetLastError());
+        if(split) {
+            gather_inputs<<<split->limit,256,0,stream>>>(static_cast<const int4*>(x.const_data_ptr()),
+                list,cpu->device,static_cast<int4*>(gate_up.mutable_data_ptr()));
+            cuda_check(cudaGetLastError());
+            cuda_check(cudaEventRecord(cpu->ready,stream));
+        }
+    } else if (split) split->submit(x, ids.mutable_data_ptr<int>(), state.const_data_ptr<int>(), slots, list,
                              static_cast<int4*>(gate_up.mutable_data_ptr()), miss, counters, active_heat, active_batch);
     const int smem = block_size * 16 + marlin_smem(block_size);
     auto bank = static_cast<int4*>(arena.mutable_data_ptr());
@@ -144,12 +163,14 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
                     int width, int k, const int4* host, bool down) {
         // W2 is one unit. Only untouched W13 banks guarantee adjacent units.
         const bool flat = direct || down;
-        auto kernel = block_size == 48 ? expert_kernel<3>(flat)
-                    : block_size == 32 ? expert_kernel<2>(flat) : expert_kernel<1>(flat);
+        auto kernel = block_size == 48 ? expert_kernel<3>(flat, slots == experts)
+                    : block_size == 32 ? expert_kernel<2>(flat, slots == experts) : expert_kernel<1>(flat, slots == experts);
         // Each slot contains two W13 unit IDs followed by one W2 unit ID.
         auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
         for (int first = 0; first < limit; first += slots) {
-            if (!direct) {
+            // With <=16 input rows a missing expert fits one M tile. Partial
+            // banks fuse that write (or bypass it); no explicit transfer remains.
+            if (!direct && (slots == experts || m > 16)) {
                 dim3 grid(32, std::min(8, slots));
                 fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + slots,
                                                     width * k / 32, units, num_units);
@@ -167,7 +188,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto act = make(n, 768, ScalarType::Half);
     auto routed = split ? split->entries : make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
-    cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
+    if (!decode) cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
                           reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size, miss, split != nullptr, counters));
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
     using Half = c10::Half;
