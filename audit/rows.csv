@@ -1,0 +1,5 @@
+anchor,arm,aligned,fp16_elements,emitted_rows_different,first_difference
+96/base,96/fast,348029,52878134144,0,
+96/base,80/base,348029,52878134144,0,
+96/fast,80/fast,348029,52878134144,0,
+80/base,80/fast,348029,52878134144,0,

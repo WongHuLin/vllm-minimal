@@ -1,0 +1,4 @@
+arm,kind,source,baseline,driver,host_gpu,uuid,cores,pool_bytes,min_total,usable_pages,state
+base,V3,2a9a30e,../runs/base,8e95e39,2,GPU-b8fe7595-8ea7-7615-3972-d9a3f48f2ac6,"48-63,144-159",20948975616,3840,7270,verified
+fast,V4,9662fe3,../profile4/runs/fast,8e95e39,3,GPU-e7744757-182b-0f11-fa43-b5d5455efd44,"64-95,160-191",20948975616,3840,7270,verified
+trace1base,V3-CUPTI,2a9a30e,../profile4/runs/trace3base,8e95e39,1,GPU-0cb03e20-e7eb-18fd-7409-8254342e49d7,"24-47,120-143",20948975616,3840,7270,verified
