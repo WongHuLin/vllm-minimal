@@ -2,6 +2,7 @@
 # Qwen3 MoE computations adapted from vLLM and MoE Infer, see NOTICE.
 """Single-GPU greedy inference. The caller supplies token IDs."""
 import json
+from contextlib import contextmanager
 from itertools import accumulate, chain
 from pathlib import Path
 
@@ -42,6 +43,8 @@ class LLM:
         if type(gpu_expert_slots) is not int or not 1 <= gpu_expert_slots <= 128:
             raise ValueError("gpu_expert_slots must be an integer in [1, 128]")
         path = Path(path)
+        self.path = path
+        self.policy = None
         cfg = json.loads((path / "config.json").read_text())
         check_config(cfg)
         if torch.cuda.get_device_capability() != (8, 6):
@@ -57,6 +60,21 @@ class LLM:
         inv = 1.0 / cfg["rope_theta"] ** (torch.arange(0, 128, 2, device=self.device, dtype=torch.float32) / 128)
         phase = torch.outer(torch.arange(self.context, device=self.device, dtype=torch.float32), inv)
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).half()
+
+    @contextmanager
+    def hybrid(self, first_cpu, sibling_offset=0):
+        """Enable V4 miss handling on fixed slots for the lifetime of this context."""
+        from .cpu_experts import CPUExperts, MissPolicy
+        if not self.layers[0].cache or self.policy is not None:
+            raise ValueError("Expected an offloaded model without an active policy")
+        with torch.cuda.device(self.device):
+            policy = MissPolicy(self.path, self.device)
+            with CPUExperts(first_cpu, sibling_offset):
+                try:
+                    self.policy = policy
+                    yield policy
+                finally:
+                    self.policy = None
 
     def _step(self, chunks, offsets, pages, cache):
         sizes = list(map(len, chunks))
@@ -80,7 +98,11 @@ class LLM:
             attn = ops.attention(q, k, v.view(-1, 4, 128), kv, slots, starts, lengths, pages, max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *layer.cache)
+            logits = project(x, layer.gate)
+            if self.policy is None:
+                x = ops.moe(x, logits, *layer.w13, *layer.w2, *layer.cache)
+            else:
+                x = self.policy.forward(x, logits, layer, starts, i)
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
         return project(x.index_select(0, starts[1:] - 1), self.head)
 
@@ -95,6 +117,11 @@ class LLM:
         if capacity > self.context or sum(map(len, prompts)) > 16384:
             raise ValueError("Context or prefill batch too long")
         batch = len(prompts)
+        if self.policy is not None:
+            if batch > 32:
+                raise ValueError("Hybrid dispatch supports up to 32 requests")
+            self.policy.reset()
+            self.policy.select(list(range(batch)), [0] * batch)
         blocks = batch * ((capacity + 15) // 16)
         pages = torch.arange(blocks, device=self.device, dtype=torch.int32).view(batch, -1)
         cache = self.embedding.new_empty((48, 2, blocks, 16, 4, 128))

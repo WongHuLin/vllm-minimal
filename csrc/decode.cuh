@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// Each row has eight distinct expert IDs from topk.
+// A 32-bit mask is the stable, token-ordered list of routes for an expert.
+#pragma once
+namespace {
+template<bool SplitCPU>
+__global__ void compact_decode(const int* ids, int m, int slots, int* state,
+        float* heat, int* last, int step, int* miss, int* counters, const int* allow,
+        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan) {
+    constexpr int M=16;
+    using Scan=cub::BlockScan<int,experts>;
+    __shared__ typename Scan::TempStorage scratch;
+    __shared__ unsigned masks[experts];
+    __shared__ int resident[experts], offsets[experts], tags[experts];
+    int e=threadIdx.x;
+    int old=e<slots ? state[e] : -1;
+    int n=8*m;
+    masks[e]=0;
+    resident[e]=-1;
+    for(int p=e;p<n+experts*(M-1);p+=experts) sorted[p]=n;
+    __syncthreads();
+    if(old>=0) resident[old]=e;
+    for(int p=e;p<n;p+=experts) atomicOr(masks+ids[p],1u<<(p/8));
+    __syncthreads();
+    unsigned mask=masks[e];
+    int count=__popc(mask), hit=resident[e];
+    if(count) last[e]=step;
+    float hsum=0;
+    #pragma unroll 4
+    for(int j=0;j<m;j++){
+        float h=__fadd_rn(__fmul_rn(heat[128*j+e],0.9170040432f),float((mask>>j)&1));
+        heat[128*j+e]=h;
+        if(SplitCPU) hsum=__fadd_rn(hsum,h);
+    }
+    int jobs=0;
+    if constexpr(SplitCPU) {
+        bool eligible=hit<0 && count==1 && allow[e] && hsum<=1.5f;
+        int rank,total;
+        Scan(scratch).ExclusiveSum(int(eligible),rank,total);
+        __syncthreads();
+        jobs=min(total,limit);
+        if(eligible && rank<jobs) {
+            int row=(__ffs(mask)-1)*8;
+            int p=row;
+            #pragma unroll
+            for(int k=1;k<8;k++) if(ids[row+k]==e) p=row+k;
+            list[rank+1]=box->routes[rank]=make_int2(p,e);
+            masks[e]=0;
+            count=0;
+        }
+        if(!e) {
+            list[0]=make_int2(jobs,0);
+            box->jobs=jobs;
+            counters[0]+=jobs; counters[1]+=jobs; counters[2]++; counters[3]+=(jobs>0);
+        }
+    }
+    int cold=__syncthreads_count(count && hit<0);
+    int size=((count+M-1)/M)*M;
+    int rank=hit;
+    offsets[e]=0;
+    __syncthreads();
+    if(!cold) {
+        // No victim sort or cache writes.
+        if(e<slots) state[slots+e]=(old>=0 && masks[old]) ? 0 : min(state[slots+e]+1,1000000000);
+        if(count) tags[e]=hit*experts+e;
+        if(!e){plan->active=plan->hits=0;*miss=jobs;}
+    } else {
+        rank=plan_slots(size,slots,state,plan,count,M,true);
+        int tag=plan->owner[e];
+        tags[e]=tag;
+        int bypass=__syncthreads_count(count && (tag & (1<<15)));
+        int fused=__syncthreads_count(count && (tag & (1<<14)));
+        if(!e){counters[4]+=bypass; counters[5]+=fused; *miss=cold+jobs;}
+    }
+    if(count) offsets[rank]=size;
+    __syncthreads();
+    int base,end;
+    Scan(scratch).ExclusiveSum(offsets[e],base,end);
+    __syncthreads();
+    offsets[e]=base;
+    if(e%slots==0) plan->begin[e/slots]=base;
+    if(!e) plan->begin[(experts+slots-1)/slots]=end;
+    __syncthreads();
+    int offset=count ? offsets[rank] : 0;
+    __syncthreads();
+    offsets[e]=offset;
+    __syncthreads();
+    for(int p=e;p<n;p+=experts){
+        int id=ids[p];
+        unsigned seen=masks[id];
+        if(!seen)continue;
+        int row=offsets[id]+__popc(seen&((1u<<(p/8))-1));
+        sorted[row]=p;
+        if(row%M==0)owners[row/M]=tags[id];
+    }
+}
+} // namespace

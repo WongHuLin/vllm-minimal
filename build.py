@@ -1,5 +1,6 @@
-"""Build only the CUDA operators used by the single-GPU Qwen3 MoE runner."""
+"""Build the SM86 CUDA operators and the optional HT execution path."""
 import argparse
+import os
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
@@ -78,9 +79,16 @@ def build(vllm, fa2, cutlass, out):
 
     with ThreadPoolExecutor(max_workers=len(includes)) as pool:
         objects = list(pool.map(compile_one, includes))
+    cpu = out / "cpu.so"
+    cxx = os.environ.get("CXX", "/opt/intel/oneapi/compiler/2025.1/bin/icpx")
+    subprocess.run([cxx, "-std=c++17", "-O3", "-march=sapphirerapids", "-fp-model=precise",
+                    "-fPIC", "-static-intel", "-shared", "-pthread", CSRC / "cpu/cpu.cpp",
+                    "-Wl,-soname,cpu.so", "-o", cpu], check=True)
     lib = out / "ops.so"
     subprocess.run(["nvcc", "--shared", *objects, f"-L{TORCH / 'lib'}",
+                    str(cpu), "-Xlinker", "-rpath", "-Xlinker", "$ORIGIN",
                     "-ltorch_cpu", "-ltorch_cuda", "-lc10", "-lc10_cuda", "-o", lib], check=True)
+    cpu.replace(ROOT / "vmini/cpu.so")
     lib.replace(ROOT / "vmini/ops.so")
 
 
