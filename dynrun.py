@@ -3,6 +3,7 @@ import ctypes as C
 from time import perf_counter as now
 from pathlib import Path
 import torch
+from schedule import physical
 from dynamic import DPool,DBPool
 
 P,I=C.c_void_p,C.c_int
@@ -18,7 +19,7 @@ class Handler:
         assert minimum == 96
         p=self.pool=m.pool
         p.capacity=p.base_pages+72*(p.max_slots-minimum)
-        assert p.capacity==4278
+        assert p.capacity==physical(minimum)-1
         assert p.max_slots==128 and not p.borrowed and not p.used
         if self.track:
             p.__class__=DBPool
@@ -99,7 +100,7 @@ class Handler:
         return logits
     def stats(self):
         p=self.pool
-        assert sum(p.slots)>=4608 and p.borrowed<=1536 and p.used<=4278
+        assert sum(p.slots)>=4608 and p.borrowed<=1536 and p.used<=p.capacity
         return min(p.slots),max(p.slots),sum(p.slots),p.used
     def post(self,sched,changed):
         self.discard({q.request_id for q in changed if q.finished})

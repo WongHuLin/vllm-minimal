@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-cd /data/wong/vmini-bench/versions/mathlive3/gqa96
+cd /data/wong/vmini-bench/versions/mathlive3/full96
 source ../../slimfinal/env.sh
 g=$1
 case "$g" in

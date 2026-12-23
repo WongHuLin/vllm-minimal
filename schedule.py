@@ -6,11 +6,12 @@ from old.config import EngineConfig,SchedulerConfig,CacheConfig,ModelConfig
 from old.sequence import Sequence
 from old.sampling_params import SamplingParams
 
-POOL=18054905856
-ALLOC=20608712704
 PAGE=1572864
+EXTRA_PAGES=1840
+POOL=18054905856 + EXTRA_PAGES*PAGE
+ALLOC=22160*1048576
 SCALE=48*128*73728
-def physical(s):return 1975+72*(128-s)
+def physical(s):return 1975+EXTRA_PAGES+72*(128-s)
 cases=json.load(open('audit/math64-eos.json'))['requests']
 assert len(cases)==64 and all(x['max_tokens'] is None and not x['ignore_eos'] for x in cases)
 assert hashlib.sha256(Path('audit/math64-eos.json').read_bytes()).hexdigest()=='bb3da2ca10e328c6bb8f37174ed5c32a7ed45709e9af6df027ff7dbd64b547b0'
