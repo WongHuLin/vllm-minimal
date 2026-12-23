@@ -85,3 +85,10 @@ numactl --physcpubind=48-79,144-175 --membind=1 python -B test_cpu.py --output "
 ```
 
 精确 CPU 算术来自原项目 experiments/hetero 的 cpu.cpp、ampere.h，依次套用 cpu32.patch、cpu32_span.patch、cpu32_acc12.patch。保留 acc12 的 ampere.h 原始散列 caa99f57025cd916eb8b383a13cedee040c23b740c8972a6fb5ef5913408beb2。CPU 入口仅保留 W4 精确路径和单 NUMA 节点。
+
+已有捕获数据时，在上面相同的 GPU、亲和和 NUMA 设置下执行以下单层回放。输入目录应包含 manifest.json 及记录 x、logits、ids、owners 和 y 的 npz 文件。只读不超过 32 行且有实际 miss 的记录。按原 owner 恢复一个专家三个单元的 W13/W2，GPU 槽位编号沿用捕获记录，地址由本算子重建，LRU 初始年龄置零。参考输出由独立进程的原 V3 库生成。每个形状交替测 GPU 回填、CPU 限 12 路和 CPU 限 128 路。CPU 模式按专家 ID 选择整组，故限额不意味着一定填满。
+
+```bash
+numactl --physcpubind=48-79,144-175 --membind=1 python -B test_capture.py --output "$OUT" --capture "$CAPTURE" --reference --lib "$GPU_REFERENCE"
+numactl --physcpubind=48-79,144-175 --membind=1 python -B test_capture.py --output "$OUT" --capture "$CAPTURE"
+```
