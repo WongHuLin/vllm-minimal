@@ -164,12 +164,15 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
             observer->last.mutable_data_ptr<int>()+observer->layer*experts,
             observer->step,miss,counters,split?split->allow.const_data_ptr<int>():nullptr,
             split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan,route,policy,
-            observer->dynamic, observer->counters.numel()==13 ? counters+9 : nullptr, observer->extended!=nullptr);
+            observer->dynamic, observer->counters.numel()==13 ? counters+9 : nullptr, observer->extended!=nullptr,
+            static_cast<const int4*>(x.const_data_ptr()),static_cast<int4*>(gate_up.mutable_data_ptr()));
         cuda_check(cudaGetLastError());
         if(split) {
-            gather_inputs<<<split->limit,256,0,stream>>>(static_cast<const int4*>(x.const_data_ptr()),
-                list,cpu->device,static_cast<int4*>(gate_up.mutable_data_ptr()));
-            cuda_check(cudaGetLastError());
+            if(!observer->dynamic) {
+                gather_inputs<<<split->limit,256,0,stream>>>(static_cast<const int4*>(x.const_data_ptr()),
+                    list,cpu->device,static_cast<int4*>(gate_up.mutable_data_ptr()));
+                cuda_check(cudaGetLastError());
+            }
             cuda_check(cudaEventRecord(cpu->ready,stream));
         }
     } else if (split) split->submit(x, ids.mutable_data_ptr<int>(), state.const_data_ptr<int>(), slots, list,

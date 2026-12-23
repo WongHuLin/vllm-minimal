@@ -6,8 +6,12 @@ constexpr int cap = 24;
 struct Estimate { int cpu, gpu, total; };
 __device__ __forceinline__ int cpu_us(int jobs, int groups) {
     if (!jobs) return 0;
-    // Cold W4A16 team time. The repeat term covers reusing the same panels.
-    return 22+17*jobs+12*(jobs-groups);
+    // 32 physical cores + SMT. See cal1.csv and firstprobe1.csv.
+    // Repeated panels and worker frequency give different slopes. Blend
+    // the two clocks and keep a margin for sparse odd route counts.
+    if (jobs==1) return 34;
+    if (jobs==2) return 49;
+    return jobs>=3*groups ? 16*jobs+5 : 19*jobs+((jobs&1)?12:5);
 }
 __device__ __forceinline__ Estimate predict(int rows,int tiles,int cold,int dma,
                                             int host_tiles,int jobs,int groups) {
@@ -22,7 +26,7 @@ __device__ __forceinline__ Estimate predict(int rows,int tiles,int cold,int dma,
     int cpu_finish=jobs ? 7 + 6*dma + cpu : 0;
     int gather=jobs ? 2+(jobs+5)/6 : 0;
     int join=jobs ? 4+(jobs+5)/6 : 0;
-    int common=15+(cold?4:0)+gather;
+    int common=19+(cold?8:0)+gather;
     return {cpu,gpu,common+max(gpu,cpu_finish)+join};
 }
 
@@ -37,13 +41,41 @@ __device__ Decision choose(int rows, int slots, int old, int hit, int count,
     // For a cold expert with rank r (hottest first), EMA assigns a slot
     // iff at least r+1 unused victims have strictly smaller scores.
     int bits=__float_as_int(score);
-    cold_score[e]=miss?bits:-1;
-    __syncthreads();
-    idle[e]=e>=slots ? INT_MAX : old<0 ? -1 : masks[old] ? INT_MAX : __float_as_int(0.f);
-    // The third array temporarily carries *all* scores, including idle ones.
     priority[e]=bits;
+    cold_score[e]=miss?bits:-1;
+    if (miss && cold==1) best=e;
     __syncthreads();
-    if (idle[e]==0) idle[e]=priority[old];
+    int price=e>=slots ? INT_MAX : old<0 ? -1 : masks[old] ? INT_MAX : priority[old];
+    int tiles=logical+__syncthreads_count(count>16);
+    if (cold==1) {
+        // One vote answers the EMA eligibility question. No victim or
+        // candidate sort, and either all of the routes move or none.
+        int id=best;
+        int routes=__popc(masks[id]);
+        bool admit=__syncthreads_or(price<priority[id]);
+        int group_tiles=1+(routes>16);
+        Estimate base=predict(rows,tiles,1,admit,admit?0:group_tiles,0,0);
+        Estimate cpu=predict(rows,tiles-group_tiles,1,0,0,routes,1);
+        int penalty=admit ? min(100,int(__int_as_float(priority[id])*8.3f)) : 0;
+        bool use=routes<=cap && allow[id] && cpu.total+penalty<base.total;
+        if (!e) {
+            if (stats) {
+                stats[0]+=use && routes>1;
+                stats[1]+=use && routes>1 ? routes : 0;
+                stats[2]=max(stats[2],use?routes:0);
+                stats[3]++;
+            }
+            if (trace) {
+                trace[0]=use?cpu.cpu:0;
+                trace[1]=use?cpu.gpu:base.gpu;
+                trace[2]=use?cpu.total:base.total;
+                trace[3]=base.total;
+            }
+        }
+        __syncthreads();
+        return {use?routes:0,int(use),0,use && miss};
+    }
+    idle[e]=price;
     __syncthreads();
     bool load=false;
     if (miss) {
@@ -58,7 +90,6 @@ __device__ Decision choose(int rows, int slots, int old, int hit, int count,
         load=balance>0;
     }
     int dma=__syncthreads_count(load);
-    int tiles=logical+__syncthreads_count(count>16);
     int mapped=cold-dma+__syncthreads_count(miss && !load && count>16);
     // Prefer whole groups with high exposed PCIe savings per route. Within
     // each cost class, lower EMA goes first. No eligible prefix is mandatory.

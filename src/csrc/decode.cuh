@@ -6,7 +6,8 @@ namespace {
 template<bool SplitCPU>
 __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int* state,
         float* heat, int* last, int step, int* miss, int* counters, const int* allow,
-        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, ready::Route route, Scores policy, bool dynamic, int* stats, bool record) {
+        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, ready::Route route, Scores policy, bool dynamic, int* stats, bool record,
+        const int4* input, int4* gate_up) {
     constexpr int M=16;
     using Scan=cub::BlockScan<int,experts>;
     __shared__ typename Scan::TempStorage scratch;
@@ -79,6 +80,20 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
         }
     }
     int cold=__syncthreads_count(count && hit<0);
+    if constexpr (SplitCPU) {
+        // The same block publishes the routes and the CPU input. Only
+        // gather when there are jobs; the event after this CTA fences both.
+        if (dynamic) {
+            for(int j=0;j<jobs;j++) {
+                int p=list[j+1].x;
+                auto out=reinterpret_cast<int4*>(box->x[j]);
+                out[e]=input[(p/8)*256+e];
+                out[e+128]=input[(p/8)*256+e+128];
+                gate_up[p*192+e]=make_int4(0,0,0,0);
+                if (e<64) gate_up[p*192+e+128]=make_int4(0,0,0,0);
+            }
+        }
+    }
     int size=((count+M-1)/M)*M;
     int rank=hit;
     offsets[e]=0;
