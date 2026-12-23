@@ -1,0 +1,8 @@
+anchor,arm,aligned,fp16_elements,emitted_rows_different,first_difference
+gqa96/g2-V0,full96/g2-V0,348029,52878134144,0,
+gqa96/g0-V1,full96/g0-V1,348029,52878134144,0,
+gqa96/g1-V2,full96/g1-V2,348029,52878134144,0,
+gqa96/g3-V3,full96/g3-V3,348029,52878134144,0,
+full96/V1,full96/V0,348029,52878134144,0,
+full96/V1,full96/V2,348029,52878134144,0,
+full96/V1,full96/V3,348029,52878134144,0,

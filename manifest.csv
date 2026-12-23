@@ -1,0 +1,5 @@
+gpu,uuid,order,arm,branch,source,driver,model,budget_bytes,slots_floor_total,result,owner,state
+0,GPU-bf65152f-e616-9c62-4a1a-fdc1ad871bfd,1,g0-V1,codex/V1-fixed-offload,d10932b,full96+capture+rows,Qwen3-30B-A3B-GPTQ-Int4,20948975616,4608,runs/g0-V1,root,verified
+1,GPU-0cb03e20-e7eb-18fd-7409-8254342e49d7,1,g1-V2,codex/V2-dynamic-memory-pool,2a9a30e,full96+capture+rows,Qwen3-30B-A3B-GPTQ-Int4,20948975616,4608,runs/g1-V2,root,verified
+2,GPU-b8fe7595-8ea7-7615-3972-d9a3f48f2ac6,1,g2-V0,codex/V0-minimal,1fa7739,full96+capture+rows,Qwen3-30B-A3B-GPTQ-Int4,20948975616,6144,runs/g2-V0,root,verified
+3,GPU-e7744757-182b-0f11-fa43-b5d5455efd44,1,g3-V3,codex/V3-kv-expert-eviction,2a9a30e,full96+capture+rows,Qwen3-30B-A3B-GPTQ-Int4,20948975616,4608,runs/g3-V3,root,verified
