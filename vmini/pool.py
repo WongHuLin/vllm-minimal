@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Round-robin lending across layers, LRU within each layer. One unit holds 24 layers of one KV page."""
+"""V3 heat-based lending across layers, LRU within each layer. One unit holds 24 layers of one KV page."""
 import torch
+
+from .selection import Selection
 
 LAYERS = 48
 HALF = 24
 UNIT_WORDS = 196608  # 768 KiB as int32
+
+
+def _indices(layers, positions, device):
+    # Pack both index arrays into a single asynchronous H2D copy.
+    host = torch.tensor([layers, positions], dtype=torch.long, device='cpu',
+                        pin_memory=device.type == 'cuda')
+    return host.to(device, non_blocking=True).unbind(0)
 
 
 class Pool:
@@ -17,7 +26,8 @@ class Pool:
         self.max_slots = slots
         self.slots = [slots] * LAYERS
         self.base_pages = base_pages
-        self.capacity = base_pages + LAYERS * (slots - 1) * 3 // 2
+        floor = 96 if slots == 128 else 1
+        self.capacity = base_pages + LAYERS * (slots - floor) * 3 // 2
         n = LAYERS * slots * 3
         self.storage = torch.empty((n + 2 * base_pages, 2, HALF, 16, 4, 128),
                                    dtype=torch.float16, device="cuda")
@@ -25,7 +35,9 @@ class Pool:
         self.layer_ids = torch.arange(LAYERS, device="cuda", dtype=torch.int32)[:, None]
         self.page_ids = self.layer_ids[:, :0]
         # A layer that ever lent a slot may contain holes or remapped IDs.
-        self.first_direct = 0 if slots == 128 else LAYERS
+        self.direct = [slots == 128] * LAYERS
+        self.selection = Selection(self.storage.device)
+        self.history = []
         self.free = torch.arange(n, len(self.storage), device="cuda", dtype=torch.int32)
         self.pairs = self.free[:0].view(0, 2)
         self.borrowed = 0
@@ -56,32 +68,44 @@ class Pool:
         self.arena.narrow(0, start, data.size(0)).copy_(data)
 
     def layer(self, i):
-        return self.units[i, :self.slots[i]], self.state[i], self.arena, i >= self.first_direct
+        return self.units[i, :self.slots[i]], self.state[i], self.arena, self.direct[i]
 
     def begin(self, batch):
         if self.rows or torch.cuda.current_stream() != self.stream:
             raise RuntimeError("Use one batch at a time on the pool's CUDA stream")
+        self.selection.begin(batch)
         self.rows = [[] for _ in range(batch)]
         self.peak_pages = 0
 
-    def _commit(self, units, state, borrowed):
-        # Outstanding loans are the prefix of the sequence 0..47, 0..47, ...
-        rounds, extra = divmod(borrowed, LAYERS)
-        counts = [self.max_slots - rounds - (i < extra) for i in range(LAYERS)]
-        self.units, self.state, self.slots, self.borrowed = units, state, counts, borrowed
-        self.first_direct = max(self.first_direct, min(borrowed, LAYERS))
+    def admit(self, count):
+        """Append new requests with no inherited heat, before reserve()."""
+        if type(count) is not int or count < 1:
+            raise ValueError("Expected a positive request count")
+        rows = self.rows + [[] for _ in range(count)]
+        heat = self.selection.resize(list(range(len(self.rows))), count)
+        self.rows, self.selection.heat, self.pages = rows, heat, None
 
     def _borrow(self, count):
-        # In each layer take empty slots first, then the oldest. Break ties
-        # by higher slot number. Padding has age -2 and is never eligible.
+        if count == 0:
+            return
+        donors = self.selection.choose(count, self.slots, self.state, self.used == 0)
+        if len(donors) != count:
+            raise ValueError("Wrong number of donors")
+        slots, direct = self.slots.copy(), self.direct.copy()
+        positions = []
+        for i in donors:
+            if not 0 <= i < LAYERS or slots[i] <= 1:
+                raise ValueError("Invalid donor")
+            positions.append(self.slots[i] - slots[i])
+            slots[i] -= 1
+            direct[i] = False
+        history = self.history + donors
         owner, age = self.state.unbind(1)
         score = age.masked_fill(owner == -1, torch.iinfo(age.dtype).max)
         rank = score.flip(1).argsort(dim=1, descending=True, stable=True)
-        turn = torch.arange(count, device=age.device)
-        layer = (self.borrowed + turn) % LAYERS
-        slot = rank.size(1) - 1 - rank[layer, turn // LAYERS]
+        layer, pos = _indices(donors, positions, age.device)
+        slot = rank.size(1) - 1 - rank[layer, pos]
         released = self.units[layer, slot].flatten()
-        # Compact metadata, never the actual weights.
         state = self.state.clone()
         state[layer, :, slot] = -2
         order = (state[:, 0] == -2).int().argsort(dim=1, stable=True)
@@ -89,25 +113,42 @@ class Pool:
         units = self.units.gather(1, order[:, :, None].expand_as(self.units))
         units.masked_fill_((state[:, 0] == -2).unsqueeze(2), -1)
         free = torch.cat((self.free, released))
-        self._commit(units, state, self.borrowed + count)
-        self.free = free
+        self.units, self.state, self.slots, self.free = units, state, slots, free
+        self.history, self.borrowed, self.direct = history, len(history), direct
 
     def _give_back(self, free):
         count = min(self.borrowed, free.numel() // 3)
         if count:
-            # Undo the most recent turns first, including across round boundaries.
-            turn = self.borrowed - 1 - torch.arange(count, device=free.device)
-            layer = turn % LAYERS
-            slot = self.max_slots - 1 - turn // LAYERS
+            slots = self.slots.copy()
+            history = self.history[:-count]
+            layers = self.history[-count:][::-1]
+            positions = []
+            for i in layers:
+                positions.append(slots[i])
+                slots[i] += 1
+            layer, slot = _indices(layers, positions, free.device)
             state, units = self.state.clone(), self.units.clone()
-            # Any three idle units can form a new slot, regardless of origin.
             state[layer, :, slot] = -1
             units[layer, slot] = free[:3 * count].view(count, 3)
             free = free[3 * count:]
-            self._commit(units, state, self.borrowed - count)
+            self.units, self.state, self.slots = units, state, slots
+            self.history, self.borrowed = history, len(history)
         self.free = free
 
     def reserve(self, lengths):
+        # Metadata tensors are published by rebinding. Restore them on a failed
+        # allocation; no scheduled KV write has occurred at this point.
+        if self.pages is not None and len(lengths) == len(self.rows) and all(
+                (n + 15) // 16 == len(row) and row for n, row in zip(lengths, self.rows)):
+            return self.pages
+        before = vars(self).copy()
+        try:
+            return self._reserve(lengths)
+        except Exception:
+            vars(self).update(before)
+            raise
+
+    def _reserve(self, lengths):
         counts = [(n + 15) // 16 for n in lengths]
         if len(counts) != len(self.rows) or any(n < max(1, len(r)) for n, r in zip(counts, self.rows)):
             raise ValueError("Only release() may remove KV pages")
@@ -170,7 +211,9 @@ class Pool:
             pairs = self.pairs
             page_ids = self.layer_ids[:, :0]
         free = torch.cat((self.free, pairs[len(live):].flatten()))
+        heat = self.selection.resize(keep)
         self._give_back(free)
+        self.selection.heat = heat
         self.pairs = pairs[:len(live)]
         self.page_ids = page_ids
         self.pages = None

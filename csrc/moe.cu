@@ -4,6 +4,7 @@
 #include "moe.h"
 #include "common.h"
 #include "align.cuh"
+#include "selection.cuh"
 #include "routing.cuh"
 #include "sum.cuh"
 #include "silu.cuh"
@@ -45,11 +46,13 @@ static auto expert_kernel(bool flat) {
     return flat ? expert_kernel<M, true>() : expert_kernel<M, false>();
 }
 
-TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
+static TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& cpu13, const TorchTensor& s13,
                             const TorchTensor& cpu2, const TorchTensor& s2,
                             const TorchTensor& addresses, const TorchTensor& state,
-                            const TorchTensor& arena, bool direct) {
+                            const TorchTensor& arena, bool direct,
+                            const TorchTensor* starts, const TorchTensor* heat,
+                            const TorchTensor* last, int64_t step) {
     const int m = x.size(0), n = m * 8;
     STD_TORCH_CHECK(m > 0 && m <= 16384, "Invalid MoE row count");
     check(x, x, ScalarType::Half, {m, 2048});
@@ -117,6 +120,16 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     auto act = make(n, 768, ScalarType::Half);
     auto routed = make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
+    if (heat) {
+        int batch = heat->size(0);
+        STD_TORCH_CHECK(batch > 0 && batch <= m && step >= 0 && step < INT32_MAX, "Invalid V3 routing batch");
+        check(*starts, x, ScalarType::Int, {batch + 1});
+        check(*heat, x, ScalarType::Float, {batch, experts});
+        check(*last, x, ScalarType::Int, {experts});
+        update_heat<<<batch, experts, 0, stream>>>(ids.const_data_ptr<int>(), starts->const_data_ptr<int>(),
+            m, heat->mutable_data_ptr<float>(), last->mutable_data_ptr<int>(), step);
+        cuda_check(cudaGetLastError());
+    }
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
                           reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size));
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
@@ -135,11 +148,37 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     return y;
 }
 
+TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
+                            const TorchTensor& cpu13, const TorchTensor& s13,
+                            const TorchTensor& cpu2, const TorchTensor& s2,
+                            const TorchTensor& addresses, const TorchTensor& state,
+                            const TorchTensor& arena, bool direct) {
+    return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct,
+                        nullptr, nullptr, nullptr, 0);
+}
+
+TorchTensor tracked_forward(const TorchTensor& x, const TorchTensor& logits,
+                            const TorchTensor& cpu13, const TorchTensor& s13,
+                            const TorchTensor& cpu2, const TorchTensor& s2,
+                            const TorchTensor& addresses, const TorchTensor& state,
+                            const TorchTensor& arena, bool direct, const TorchTensor& starts,
+                            const TorchTensor& heat, const TorchTensor& last, int64_t step) {
+    return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct,
+                        &starts, &heat, &last, step);
+}
+
 STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("choose_layers(Tensor heat, Tensor last, Tensor state, Tensor(a!) device, Tensor(b!) host, "
+          "Tensor slots, Tensor(c!) dest, int floor) -> ()");
+    m.def("tracked_moe(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
+          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct, Tensor starts, "
+          "Tensor(c!) heat, Tensor(d!) last, int step) -> Tensor");
     m.def("moe(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
           "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct=False) -> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
+    m.impl("choose_layers", TORCH_BOX(&choose_layers));
+    m.impl("tracked_moe", TORCH_BOX(&tracked_forward));
     m.impl("moe", TORCH_BOX(&experts_forward));
 }

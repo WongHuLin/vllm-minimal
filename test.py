@@ -86,9 +86,10 @@ class TestGreedy(unittest.TestCase):
         ref = run()
         p.begin(1)
         try:
-            for slots in (127, 96, 32, 7, 1):
+            for slots in (127, 112, 96):
                 p.reserve([16 * 72 * (128 - slots)])
-                self.assertEqual(p.slots[0], slots)
+                self.assertEqual(sum(p.slots), 48 * slots)
+                slots = p.slots[0]
                 self.assertTrue(torch.equal(run().view(torch.int16), ref.view(torch.int16)))
                 ids = p.state[0, 0, :slots].long().cpu()
                 self.assertEqual(ids.unique().numel(), slots)
@@ -137,7 +138,7 @@ class TestPool(unittest.TestCase):
     @torch.inference_mode()
     def test_00_resident_ages_and_returned_holes(self):
         p = self.model.pool
-        self.assertEqual(p.first_direct, 0)
+        self.assertTrue(all(p.direct))
         p.begin(1)
         try:
             layer = self.model.layers[0]
@@ -147,11 +148,11 @@ class TestPool(unittest.TestCase):
             self.assertTrue((p.state[0, 1, 120:] == 0).all())
             self.assertTrue((p.state[0, 1, :120] == 1).all())
             p.reserve([17])
-            self.assertEqual(p.first_direct, 1)
+            self.assertFalse(p.direct[0])
             self.assertNotIn(119, p.state[0, 0].tolist())
         finally:
             p.release([])
-        self.assertEqual(p.first_direct, 1)
+        self.assertFalse(p.direct[0])
         self.assertEqual(p.state[0, 0, -1].item(), -1)
 
     @torch.inference_mode()
@@ -262,7 +263,7 @@ class TestPool(unittest.TestCase):
         p.begin(1)
         try:
             p.reserve([16 * p.capacity])
-            self.assertEqual(p.slots, [1] * 48)
+            self.assertEqual(sum(p.slots), 4608)
             with self.assertRaises(ValueError):
                 p.reserve([16 * p.capacity + 1])
             with self.assertRaises(ValueError):

@@ -75,6 +75,7 @@ class LLM:
         ids = torch.tensor(list(chain.from_iterable(chunks)), device=self.device)
         residual = self.embedding[ids]
         x = ops.rms_norm(residual, self.layers[0].input_norm, self.eps)
+        selection = self.pool.selection
         for i, layer in enumerate(self.layers):
             if i:
                 ops.fused_add_rms_norm(x, residual, layer.input_norm, self.eps)
@@ -85,7 +86,10 @@ class LLM:
             attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i))
+            x = ops.tracked_moe(x, project(x, layer.gate), *layer.w13, *layer.w2,
+                                *self.pool.layer(i), starts, selection.heat[i],
+                                selection.last[i], selection.step)
+        selection.step += 1
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
         return project(x.index_select(0, starts[1:] - 1), self.head)
 

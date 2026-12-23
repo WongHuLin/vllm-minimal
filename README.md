@@ -1,4 +1,4 @@
-# vLLM Minimal · V2 动态显存池
+# vLLM Minimal · V4 / 01 · 原 V3 选层
 
 单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。只提供固定批次的贪心生成。运行时使用 PyTorch、Triton、safetensors 和本地编译的 `vmini/ops.so`，不导入 vLLM Python 包。
 
@@ -31,7 +31,7 @@ tokens = model.generate([[785, 6722, 315, 9625, 374]], max_tokens=12)
 print(tokens, model.pool.peak_pages)
 ```
 
-V2 默认使用动态池。`LLM(path)` 等同于 `LLM(path, gpu_expert_slots=128, kv_base_pages=0)`。每层上限为 1–128 个槽。初始 KV 页数可以为 0，若每层仅一个槽则至少需要一页。CPU 锁页内存保存 13.5 GiB 的打包权重，所有 scale 常驻 GPU。
+本分支默认使用动态池。`LLM(path)` 等同于 `LLM(path, gpu_expert_slots=128, kv_base_pages=0)`。每层上限为 1–128 个槽。初始 KV 页数可以为 0，若每层仅一个槽则至少需要一页。CPU 锁页内存保存 13.5 GiB 的打包权重，所有 scale 常驻 GPU。
 
 ## 计算分块
 
@@ -40,7 +40,7 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 ## 借还规则
 
 - 共享池大小为 `108 MiB × 每层槽数上限 + 1.5 MiB × 初始页数`，不含其他参数和工作区。每个单元为 768 KiB。W13 初次装载时占相邻的两个单元，归还后的两个地址可以不连续。W2 使用一个单元。KV 每 16 个 token 计两个单元，分别供前后 24 层使用。同一请求同一步新增的页按层紧邻排布，单元内先存 K 再存 V。扩容只追加新地址，原页不重排。
-- KV 先用空闲单元，再从第 0 到第 47 层轮转借槽。层内先借空槽，再按 LRU 淘汰。每层至少留一个槽，各层相差最多一个槽。需求超出容量时，在写入前抛出 ValueError 并归还借槽。
+- 从 128 槽起步时全局保留至少 4,608 槽，首次预填轮转借出。后续借槽按存活请求逐专家热度之和、最近激活步和专家 ID 选层，限制每层的执行波次。层内先借空槽，再按 LRU 淘汰。其他起始容量保留每层一槽的测试边界。需求超出容量时，在写入前抛出 ValueError 并归还借槽。
 - 请求结束时直接释放单元，凑齐三个就逆序归还一槽。保留专家与存活 KV 的地址不变。批次结束时容量全部恢复，缺失权重按需回填。
 - 初始 128 槽且从未借出过槽的层，直接按专家 ID 寻址，更新使用年龄并跳过回填。借出过槽的层即使恢复到 128 槽，仍通过缓存状态判断命中，避免误读空槽。
 
@@ -49,3 +49,15 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 ## 单 token GQA
 
 批内每条请求只有一个查询位置时，FA2 将共享同一个 KV 头的 8 个查询头放在同一个线程块内。输入和输出按原步长寻址，无需转置拷贝。每组使用该请求实际的 KV 长度，包含刚写入的位置。多 token 及混合长度批次继续使用原有的因果掩码。
+
+
+## 单层验收
+
+新增 `tracked_moe` 在原路由结果上逐 token 累加每请求热度，保留 `moe` 原接口作为对照。选择层时同步一次 GPU 热度与槽摘要。结束或抢占调用 `pool.release(keep)` 只保留存活请求热度，新增调用 `pool.admit(count)` 追加零热度；层级最近激活步按原 V3 保留。无完整请求调度器。
+
+在本分支构建以后，以下命令各自使用单独进程，先由原 V3 生成单层参考，再验证本分支。无需加载完整模型或生成请求。
+
+```bash
+python test_selection.py --ops "$BASE_OPS" --save --reference /tmp/v3-reference.pt
+python test_selection.py --original-quote "$QUOTE_SO" --reference /tmp/v3-reference.pt
+```
