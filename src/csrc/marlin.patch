@@ -14,22 +14,45 @@
 +++ moe.h
 @@ -55,1 +55,1 @@
 -          const bool is_zp_float   // is zero point of float16 type?
-+          const bool is_zp_float, const bool contiguous, const bool may_read
++          const bool is_zp_float, const bool contiguous, const bool may_read, const int prefetch
 @@ -59,1 +59,2 @@
 -    const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
 +    int4* __restrict__ B,
 +    const int* unit_ids, int num_units, const int4* host_weights,
 @@ -223,1 +224,1 @@
 -          const bool is_zp_float   // is zero point of float16 type?
-+          const bool is_zp_float, const bool contiguous, const bool may_read
++          const bool is_zp_float, const bool contiguous, const bool may_read, const int prefetch
 @@ -227,1 +228,2 @@
 -    const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
 +    int4* __restrict__ B,
 +    const int* unit_ids, int num_units, const int4* host_weights,
-@@ -278,1 +280,5 @@
+@@ -278,1 +280,28 @@
 -  int num_tokens_past_padded = num_tokens_past_padded_ptr[0];
-+  int begin = num_tokens_past_padded_ptr[0];
-+  int num_tokens_past_padded = num_tokens_past_padded_ptr[1] - begin;
++  int grid = gridDim.x, cta = blockIdx.x;
++  long long* times = reinterpret_cast<long long*>(locks);
++  int begin, num_tokens_past_padded;
++  if constexpr (prefetch) {
++    const auto* plan = reinterpret_cast<const Plan*>(num_tokens_past_padded_ptr);
++    if (grid > pf::math_ctas) {
++      if (cta < pf::loaders) {
++        pf::copy<prefetch == 2>(host_weights,B,unit_ids,num_units,plan,
++                                 prob_k == 2048 ? 2 : 1,times);
++        return;
++      }
++      cta -= pf::loaders;
++    }
++    grid = pf::math_ctas;
++    begin = 0;
++    num_tokens_past_padded = plan->begin[0];
++    if (cta >= num_tokens_past_padded / 16 * (prob_n / 128)) return;
++    if constexpr (prefetch == 2) {
++      if (!threadIdx.x) times[2*(pf::trace_offset+cta)] = pf::timer();
++      __syncthreads();
++    }
++  } else {
++    begin = num_tokens_past_padded_ptr[0];
++    num_tokens_past_padded = num_tokens_past_padded_ptr[1] - begin;
++  }
 +  if (!num_tokens_past_padded) return;
 +  sorted_token_ids_ptr += begin;
 +  expert_ids_ptr += begin / (16 * thread_m_blocks);
@@ -44,8 +67,8 @@
 -  int part1_mn_iters = 0;
 +  int part2_mn_tiles = 0;
 +  int part1_mn_iters = div_ceil(
-+      max(global_mn_tiles - static_cast<int>(blockIdx.x), 0),
-+      static_cast<int>(gridDim.x));
++      max(global_mn_tiles - cta, 0),
++      grid);
    bool in_part2 = false;
 -
 -  // we use DP + two-tile SK here
@@ -73,7 +96,8 @@
 -
 +
    int slice_row = 0;
-   int slice_col_par = blockIdx.x;
+-  int slice_col_par = blockIdx.x;
++  int slice_col_par = cta;
 @@ -403,1 +391,5 @@
    int64_t B_expert_off = 0;
 +  constexpr int unit_size = 49152;  // 768 KiB in int4 vectors
@@ -110,3 +134,14 @@
 +        } else {
 +          cp_async4(dst, src);
 +        }
+@@ -1947,1 +1950,1 @@
+-        slice_col_par += gridDim.x;
++        slice_col_par += grid;
+@@ -1985,3 +1988,7 @@
+     }
+   }
++  if constexpr (prefetch == 2) {
++    __syncthreads();
++    if (!threadIdx.x) times[2*(pf::trace_offset+cta)+1] = pf::timer();
++  }
+ }

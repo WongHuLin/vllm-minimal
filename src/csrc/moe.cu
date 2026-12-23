@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from MoE Infer's invariant MoE launcher. Each route keeps its ID.
 #define MARLIN_NAMESPACE_NAME mini_moe
-#include "moe.h"
 #include "common.h"
 #include "align.cuh"
+#include "prefetch.cuh"
+#include "moe.h"
 #include "routing.cuh"
 #include "sum.cuh"
 #include "silu.cuh"
@@ -37,10 +38,10 @@ static const int4* mapped(const TorchTensor& host, int k, int n) {
     return static_cast<const int4*>(ptr);
 }
 
-template<int M, bool Flat, bool MayRead=true>
+template<int M, bool Flat, bool MayRead=true, int Prefetch=0>
 static auto expert_kernel() {
     constexpr auto fp16 = vllm::kFloat16.id();
-    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false, Flat, MayRead>;
+    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false, Flat, MayRead, Prefetch>;
 }
 
 template<int M>
@@ -70,7 +71,8 @@ __global__ void observe(const int* ids, const int* starts, float* heat, int* las
 
 struct Observe {
     const TorchTensor &starts, &heat, &last, &miss, &counters;
-    int64_t step, layer;
+    int64_t step, layer, policy;
+    long long* trace;
 };
 
 TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
@@ -119,6 +121,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     float* active_heat = nullptr;
     int active_batch = 0;
     const bool decode = observer && m <= 32 && observer->starts.size(0) == m+1;
+    const bool pipe = decode && observer->policy && m>16 && slots<experts;
     if (observer) {
         const auto& o = *observer;
         int batch = o.starts.size(0)-1;
@@ -128,7 +131,8 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         check(o.heat, x, ScalarType::Float, {48,batch,128});
         check(o.last, x, ScalarType::Int, {48,128});
         check(o.miss, x, ScalarType::Int, {o.miss.size(0),48});
-        check(o.counters, x, ScalarType::Int, {6});
+        STD_TORCH_CHECK(o.counters.numel()==6 || o.counters.numel()==10,"counter width");
+        check(o.counters, x, ScalarType::Int, {o.counters.numel()});
         active_batch = batch;
         active_heat = o.heat.mutable_data_ptr<float>() + o.layer*batch*128;
         if (!decode) observe<<<batch,128,0,stream>>>(ids.const_data_ptr<int>(), o.starts.const_data_ptr<int>(),
@@ -146,7 +150,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
             state.mutable_data_ptr<int>(),active_heat,
             observer->last.mutable_data_ptr<int>()+observer->layer*experts,
             observer->step,miss,counters,split?split->allow.const_data_ptr<int>():nullptr,
-            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan);
+            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan,pipe,observer->counters.numel()==10);
         cuda_check(cudaGetLastError());
         if(split) {
             gather_inputs<<<split->limit,256,0,stream>>>(static_cast<const int4*>(x.const_data_ptr()),
@@ -170,7 +174,28 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         for (int first = 0; first < limit; first += slots) {
             // With <=16 input rows a missing expert fits one M tile. Partial
             // banks fuse that write (or bypass it); no explicit transfer remains.
-            if (!direct && (slots == experts || m > 16)) {
+            if (pipe && first == 0) {
+                auto trace = observer->trace;
+                if (trace && down) trace += 2*pf::cols;
+                const bool serial = observer->policy == 2;
+                if (serial) {
+                    auto copier = trace ? pf::serial<true> : pf::serial<false>;
+                    copier<<<pf::loaders,128,0,stream>>>(host,bank,units,num_units,plan,down?1:2,trace);
+                    cuda_check(cudaGetLastError());
+                }
+                // No host readback or cross-stream fence. Hit and copy CTAs
+                // only touch disjoint weight slots and never spin.
+                auto hot = trace
+                    ? (down ? expert_kernel<1,true,false,2>() : expert_kernel<1,false,false,2>())
+                    : (down ? expert_kernel<1,true,false,1>() : expert_kernel<1,false,false,1>());
+                hot<<<pf::math_ctas+(serial?0:pf::loaders),128,smem,stream>>>(
+                    static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units, host,
+                    static_cast<int4*>(y.mutable_data_ptr()), nullptr, nullptr, nullptr,
+                    static_cast<const int4*>(s.const_data_ptr()), nullptr, nullptr,
+                    rows, owners, plan->begin, weights.const_data_ptr<float>(), down ? 1 : 8, down,
+                    down ? n : m, width, k, reinterpret_cast<int*>(trace), false, false, true);
+                cuda_check(cudaGetLastError());
+            } else if (!direct && (slots == experts || m > 16)) {
                 dim3 grid(32, std::min(8, slots));
                 fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + slots,
                                                     width * k / 32, units, num_units);
@@ -233,8 +258,13 @@ TorchTensor offline_forward(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& arena, bool direct, const TorchTensor& starts,
                             const TorchTensor& heat, const TorchTensor& last, const TorchTensor& miss,
                             int64_t step, int64_t layer, const TorchTensor& packed, const TorchTensor& allow,
-                            const TorchTensor& stats, const TorchTensor& counters) {
-    Observe obs{starts, heat, last, miss, counters, step, layer};
+                            const TorchTensor& stats, const TorchTensor& counters,
+                            int64_t policy, const std::optional<TorchTensor>& trace, bool probe) {
+    STD_TORCH_CHECK(policy>=0 && policy<=2,"prefetch 0=off 1=parallel 2=serial");
+    if (trace) check(*trace, x, ScalarType::Long, {2,pf::cols,2});
+    Observe obs{starts, heat, last, miss, counters, step, layer, policy,
+                trace ? static_cast<long long*>(trace->mutable_data_ptr()) : nullptr};
+    if (probe) return experts_impl(x,logits,cpu13,s13,cpu2,s2,addresses,state,arena,direct,nullptr,&obs);
     if (addresses.size(0)==experts || x.size(0)>32 || x.size(0)<16)
         return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, nullptr, &obs);
     auto entries=torch::stable::empty({x.size(0)*8, 2048}, ScalarType::Half, std::nullopt, x.device());
@@ -246,7 +276,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
     m.def("moe_offline(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
           "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct, Tensor starts, "
           "Tensor(c!) heat, Tensor(d!) last, Tensor(e!) miss, int step, int layer, Tensor packed, "
-          "Tensor allow, Tensor(f!) stats, Tensor(g!) counters) -> Tensor");
+          "Tensor allow, Tensor(f!) stats, Tensor(g!) counters, int prefetch=1, Tensor(h!)? trace=None, bool gpu_probe=False) -> Tensor");
     m.def("cpu_open(Tensor anchor, int first, int sibling) -> ()");
     m.def("cpu_close(Tensor anchor) -> ()");
     m.def("moe_cpu(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "

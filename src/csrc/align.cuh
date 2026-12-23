@@ -41,7 +41,7 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
 // One entry per logical expert, with wave boundaries in padded row units.
 struct Plan {
     int begin[experts + 1], owner[experts], load[experts];
-    int hits, active;
+    int hits, active, prefetched;
 };
 
 __device__ int rank_key(const int* keys, int i, int count) {

@@ -5,7 +5,7 @@ namespace {
 template<bool SplitCPU>
 __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int* state,
         float* heat, int* last, int step, int* miss, int* counters, const int* allow,
-        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan) {
+        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, bool pipe, bool extended) {
     constexpr int M=16;
     using Scan=cub::BlockScan<int,experts>;
     __shared__ typename Scan::TempStorage scratch;
@@ -62,14 +62,26 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
         // Includes banks with inactive holes. No victim sort or cache writes.
         if(e<slots) state[pitch+e]=(old>=0 && masks[old]) ? 0 : min(state[pitch+e]+1,1000000000);
         if(count) tags[e]=hit*experts+e;
-        if(!e){plan->active=plan->hits=0;*miss=jobs;}
+        if(!e){plan->prefetched=plan->active=plan->hits=0;*miss=jobs;}
     } else {
         rank=plan_slots(size,slots,state,plan,pitch,count,M);
         int tag=plan->owner[e];
-        tags[e]=tag;
+        // The first wave owns each slot at most once. Hits come first,
+        // then cold refills into slots unused by any hit, then bypasses.
+        const int staged = pipe ? min(slots,plan->active)-plan->hits : 0;
+        const bool selected = pipe && count && rank>=plan->hits && rank<plan->hits+staged;
+        tags[e]=selected ? tag & ~(1<<14) : tag;
+        int replaced=__syncthreads_count(selected && (tag & (1<<14)));
         int bypass=__syncthreads_count(count && (tag & (1<<15)));
         int fused=__syncthreads_count(count && (tag & (1<<14)));
-        if(!e){counters[4]+=bypass; counters[5]+=fused; *miss=cold+jobs;}
+        if(!e) {
+            counters[4]+=bypass; counters[5]+=fused; *miss=cold+jobs;
+            plan->prefetched=staged;
+            if (extended && staged) {
+                counters[6]++; counters[7]+=staged; counters[8]+=replaced;
+                counters[9]+=plan->hits;
+            }
+        }
     }
     if(count) offsets[rank]=size;
     __syncthreads();
@@ -80,6 +92,9 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
     if(e%slots==0) plan->begin[e/slots]=base;
     if(!e) plan->begin[(experts+slots-1)/slots]=end;
     __syncthreads();
+    // The first Marlin launch handles [0,begin[0]), the second
+    // handles [begin[0],begin[1]). All other waves stay unchanged.
+    if (!e && plan->prefetched) plan->begin[0]=offsets[plan->hits];
     int offset=count ? offsets[rank] : 0;
     __syncthreads();
     offsets[e]=offset;
