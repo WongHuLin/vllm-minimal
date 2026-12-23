@@ -55,7 +55,7 @@ __device__ int rank_key(const int* keys, int i, int count) {
 // hit order followed by inactive slots (oldest first). Reuse this list
 // cyclically only after a complete wave has consumed the previous weights.
 __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
-                          int pitch) {
+                          int pitch, int block_size, const bool* fuse) {
     __shared__ int active[experts], resident[experts], key[experts], order[experts];
     int e = threadIdx.x;
     active[e] = size != 0;
@@ -80,6 +80,9 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
     int rank = rank_key(key, e, experts);
     int slot = order[rank % slots];
     int tag = slot * experts + e;
+    // A single M tile has one CTA per N stripe and exclusive full-K writes.
+    // Multiple M tiles would race on the same B bytes. Use explicit refill there.
+    if (hit < 0 && size == block_size && fuse && fuse[e]) tag |= 1 << 14;
     plan->owner[e] = tag;
     plan->load[rank] = tag;
     if (e < slots) state[pitch + e] = age;
@@ -94,7 +97,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
 
 // Counts become absolute starting positions for each (tile, expert).
 __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state,
-                             int pitch, bool direct, int block_size) {
+                             int pitch, bool direct, int block_size, const bool* mask) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -113,7 +116,7 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
         state[pitch + e] = size ? 0 : min(state[pitch + e] + 1, 1000000000);
         plan->owner[e] = e * (experts + 1);
     } else {
-        rank = plan_slots(size, slots, state, plan, pitch);
+        rank = plan_slots(size, slots, state, plan, pitch, block_size, mask);
     }
     __shared__ int offsets[experts];
     offsets[rank] = size;
@@ -143,12 +146,12 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
                        Plan* plan, int* work, int slots, int* state,
-                       int pitch, bool direct, int block_size) {
+                       int pitch, bool direct, int block_size, const bool* mask) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size, mask);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, plan, block_size);
     return cudaGetLastError();
 }

@@ -49,3 +49,19 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 ## 单 token GQA
 
 批内每条请求只有一个查询位置时，FA2 将共享同一个 KV 头的 8 个查询头放在同一个线程块内。输入和输出按原步长寻址，无需转置拷贝。每组使用该请求实际的 KV 长度，包含刚写入的位置。多 token 及混合长度批次继续使用原有的因果掩码。
+
+## V4 实验 04 · 单 M tile 融合回填
+
+构建方式与上文一致。此分支为 `torch.ops.vmini.moe` 追加可选参数 `fuse_refill`，调用方可传连续且 16 字节对齐的 CUDA bool[128]。原接口不传该参数时仍按原策略显式回填。仅单层算子选路，LLM 默认生成路径不变。
+
+```python
+mask = torch.ones(128, dtype=torch.bool, device=x.device)
+y = torch.ops.vmini.moe(x, logits, *layer.w13, *layer.w2, *pool.layer(i),
+                        fuse_refill=mask)
+```
+
+命中始终读取原槽。标记为融合且只占一个 M tile 的缺失专家，在 Marlin 的 B 矩阵取数处从锁页主存载入一个 int4 向量，同时写入共享内存供当前计算使用，并写入该槽对应的 GPU 权重地址。单个 M tile 的各 N 条带采用互斥的全 K 工作分配，每个向量只有一个写者。多个 M tile 共享同一权重时自动回退到显式回填，避免重复写和跨 CTA 竞争。W13 可分散在两个单元中，scale 保持 GPU 常驻。复用槽位时沿用原来的分波次序。
+
+与现有池相同，单流顺序保证激活和下一层访问在上述写入完成后执行，owner 在计划阶段更新，不能作为其他流可并发读取的就绪信号。锁页主权重和 GPU 池在调用完成前必须保持有效。
+
+单层验收不加载整个模型。先单独运行 `python check_miss.py --baseline /path/to/original/vmini/ops.so --out original.json`，再运行 `python check_miss.py --compare original.json --out result.json`。两次使用相同的 MODEL 环境变量。可对两条指令同时添加 `--capture <verify18/capture/runs/new/capture>`。后缀 -96、-124 表示将捕获布局截断为前 96、124 槽的定向实验。
