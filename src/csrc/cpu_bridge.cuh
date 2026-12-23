@@ -10,6 +10,7 @@ struct Mailbox {
     int jobs;
     int2 routes[128];
     alignas(16) half x[128][2048], y[128][2048];
+    int estimate[4];
 };
 
 __global__ void make_silu_table(half2* lut) {
@@ -161,7 +162,7 @@ struct Split {
         cuda_check(cudaEventRecord(c.ready, c.stream));
     }
 
-    void finish(const float* weights, const int2* list, bool waited=false) const {
+    void finish(const float* weights, const int2* list, bool waited=false, long long* extended=nullptr, bool dynamic=false) const {
         auto& c = *cpu;
         // Resident GPU computation is already queued. The ready event also
         // fences the previous call's use of this stream-local mailbox.
@@ -176,9 +177,26 @@ struct Split {
         }
         auto begin = std::chrono::steady_clock::now();
         if (n) STD_TORCH_CHECK(ht_run(c.pool, n, rows, c.host->x, c.host->y) == 0, "CPU expert failure");
+        auto stop=std::chrono::steady_clock::now();
+        if (extended) {
+            unsigned used[4]={};
+            for(int j=0;j<n;++j) {
+                int e=c.host->routes[j].y;
+                used[e/32]|=1u<<(e%32);
+            }
+            extended[0]=n;
+            extended[1]=__builtin_popcount(used[0])+__builtin_popcount(used[1])+
+                        __builtin_popcount(used[2])+__builtin_popcount(used[3]);
+            extended[3]=n?std::chrono::duration_cast<std::chrono::nanoseconds>(stop-begin).count():0;
+            extended[7]=n?std::chrono::duration_cast<std::chrono::nanoseconds>(stop.time_since_epoch()).count():0;
+            if(dynamic) {
+                extended[2]=1000ll*c.host->estimate[0];
+                for(int j=1;j<4;j++) extended[3+j]=1000ll*c.host->estimate[j];
+            }
+        }
         float* values = stats.mutable_data_ptr<float>();
         values[0] = n;
-        values[1] = std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now()-begin).count();
+        values[1] = std::chrono::duration<float, std::micro>(stop-begin).count();
         values[2] = values[3] = 0;
         if (profile) cuda_check(cudaEventRecord(c.returned, c.stream));
         if (n) {

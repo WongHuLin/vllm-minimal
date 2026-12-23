@@ -78,7 +78,8 @@ struct Observe {
     const float* live;
     const int* index;
     int rows;
-    bool ema;
+    bool ema, dynamic;
+    long long* extended;
 };
 
 TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
@@ -136,7 +137,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         check(o.heat, x, ScalarType::Float, {48,batch,128});
         check(o.last, x, ScalarType::Int, {48,128});
         check(o.miss, x, ScalarType::Int, {o.miss.size(0),48});
-        STD_TORCH_CHECK(o.counters.numel()==6 || o.counters.numel()==9,"Counters shape");
+        STD_TORCH_CHECK(o.counters.numel()==6 || o.counters.numel()==9 || o.counters.numel()==13,"Counters shape");
         check(o.counters, x, ScalarType::Int, {o.counters.numel()});
         active_batch = batch;
         active_heat = o.heat.mutable_data_ptr<float>() + o.layer*batch*128;
@@ -155,14 +156,15 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     ready::Route route{dma ? transfer->device : nullptr,addresses.const_data_ptr<int>()};
     Scores policy{active_heat, observer?observer->live:nullptr, observer?observer->index:nullptr,
                   observer && observer->index ? observer->rows:active_batch,active_batch,
-                  observer && observer->counters.numel()==9?counters+6:nullptr,dma && observer->ema};
+                  observer && observer->counters.numel()>=9?counters+6:nullptr,dma && observer->ema};
     if (decode) {
         auto compact = split ? compact_decode<true> : compact_decode<false>;
         compact<<<1, experts, 0, stream>>>(ids.const_data_ptr<int>(),m,slots,pitch,
             state.mutable_data_ptr<int>(),active_heat,
             observer->last.mutable_data_ptr<int>()+observer->layer*experts,
             observer->step,miss,counters,split?split->allow.const_data_ptr<int>():nullptr,
-            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan,route,policy);
+            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan,route,policy,
+            observer->dynamic, observer->counters.numel()==13 ? counters+9 : nullptr, observer->extended!=nullptr);
         cuda_check(cudaGetLastError());
         if(split) {
             gather_inputs<<<split->limit,256,0,stream>>>(static_cast<const int4*>(x.const_data_ptr()),
@@ -230,7 +232,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     cuda_check(cudaGetLastError());
     gemm(act, s2, routed, 2048, 768, host2, true);
     if (dma) ticket.submit(cpu13.const_data_ptr(),cpu2.const_data_ptr(),bank,num_units,desc_ready,observer->host_trace);
-    if (split) split->finish(weights.const_data_ptr<float>(), list, dma);
+    if (split) split->finish(weights.const_data_ptr<float>(), list, dma, observer->extended, decode && observer->dynamic);
     vllm::moe::moe_sum_vec_kernel<Half, int, 8, false><<<m, 256, 0, stream>>>(
         static_cast<Half*>(y.mutable_data_ptr()), static_cast<const Half*>(routed.const_data_ptr()),
         m, 2048, 8 * 2048, 2048, nullptr, nullptr, 0, 0);
@@ -268,11 +270,12 @@ TorchTensor offline_forward(const TorchTensor& x, const TorchTensor& logits,
                             int64_t policy, const std::optional<TorchTensor>& trace,
                             const std::optional<TorchTensor>& host_trace, bool gpu_probe,
                             const std::optional<TorchTensor>& live, const std::optional<TorchTensor>& index) {
-    STD_TORCH_CHECK(policy>=0 && policy<=2,"Unknown DMA policy");
+    STD_TORCH_CHECK(policy>=0 && policy<=3,"Unknown DMA policy");
     if (trace) check(*trace,x,ScalarType::Long,{2,144,4});
     if (host_trace) {
         STD_TORCH_CHECK(host_trace->device().is_cpu(),"CPU profile buffer required");
-        check(*host_trace,*host_trace,ScalarType::Long,{8});
+        STD_TORCH_CHECK(host_trace->numel()==8 || host_trace->numel()==16, "Invalid CPU profile length");
+        check(*host_trace,*host_trace,ScalarType::Long,{host_trace->numel()});
     }
     STD_TORCH_CHECK(live.has_value()==index.has_value() && layer>=0 && layer<48,"Invalid live rows");
     int rows=live?live->size(1):0;
@@ -285,11 +288,13 @@ TorchTensor offline_forward(const TorchTensor& x, const TorchTensor& logits,
                 trace ? static_cast<long long*>(trace->mutable_data_ptr()) : nullptr,
                 host_trace ? static_cast<long long*>(host_trace->mutable_data_ptr()) : nullptr,
                 live?live->const_data_ptr<float>()+layer*rows*128:nullptr,
-                index?index->const_data_ptr<int>():nullptr,rows,policy==1};
-    if (gpu_probe || addresses.size(0)==experts || x.size(0)>32 || x.size(0)<16)
+                index?index->const_data_ptr<int>():nullptr,rows,policy==1 || policy==3,policy==1,
+                host_trace && host_trace->numel()==16 ? static_cast<long long*>(host_trace->mutable_data_ptr())+8:nullptr};
+    bool dyn=policy==1 && starts.size(0)==x.size(0)+1;
+    if (gpu_probe || addresses.size(0)==experts || x.size(0)>32 || (!dyn && x.size(0)<16))
         return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, nullptr, &obs);
     auto entries=torch::stable::empty({x.size(0)*8, 2048}, ScalarType::Half, std::nullopt, x.device());
-    Split split{packed, allow, entries, stats, 12, false};
+    Split split{packed, allow, entries, stats, dyn ? splitcost::cap : 12, false};
     return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, &split, &obs);
 }
 

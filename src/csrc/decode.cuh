@@ -1,11 +1,12 @@
 // Kernel-only experiment. Each row has eight distinct expert IDs from topk.
 // A 32-bit mask is the stable, token-ordered list of routes for an expert.
 #pragma once
+#include "split.cuh"
 namespace {
 template<bool SplitCPU>
 __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int* state,
         float* heat, int* last, int step, int* miss, int* counters, const int* allow,
-        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, ready::Route route, Scores policy) {
+        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, ready::Route route, Scores policy, bool dynamic, int* stats, bool record) {
     constexpr int M=16;
     using Scan=cub::BlockScan<int,experts>;
     __shared__ typename Scan::TempStorage scratch;
@@ -33,13 +34,34 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
     }
     int logical=__syncthreads_count(count>0);
     if (!e && policy.totals) policy.totals[0]+=logical;
-    int jobs=0;
+    int jobs=0, groups=0;
     if constexpr(SplitCPU) {
+      if (dynamic) {
+        int* trace=record ? box->estimate : nullptr;
+        if (!e && record) for(int k=0;k<4;k++) trace[k]=0;
+        auto d=splitcost::choose(m,slots,old,hit,count,policy.index?policy.sum(e):hsum,
+                                 logical,masks,allow,stats,trace);
+        jobs=d.jobs;
+        groups=d.groups;
+        if (d.take) {
+            int offset=d.offset;
+            for(unsigned left=mask;left;left&=left-1) {
+                int row=(__ffs(left)-1)*8;
+                int p=row;
+                #pragma unroll
+                for(int k=1;k<8;k++) if(ids[row+k]==e) p=row+k;
+                list[offset+1]=box->routes[offset]=make_int2(p,e);
+                offset++;
+            }
+            masks[e]=0;
+            count=0;
+        }
+      } else {
         bool eligible=!holes && hit<0 && count==1 && allow[e] && hsum<=1.5f;
         int rank,total;
         Scan(scratch).ExclusiveSum(int(eligible),rank,total);
         __syncthreads();
-        jobs=min(total,limit);
+        groups=jobs=min(total,limit);
         if(eligible && rank<jobs) {
             int row=(__ffs(mask)-1)*8;
             int p=row;
@@ -49,10 +71,11 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
             masks[e]=0;
             count=0;
         }
+      }
         if(!e) {
             list[0]=make_int2(jobs,0);
             box->jobs=jobs;
-            counters[0]+=jobs; counters[1]+=jobs; counters[2]++; counters[3]+=(jobs>0);
+            counters[0]+=jobs; counters[1]+=groups; counters[2]++; counters[3]+=(jobs>0);
         }
     }
     int cold=__syncthreads_count(count && hit<0);
@@ -65,7 +88,7 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
         if(e<slots) state[pitch+e]=(old>=0 && masks[old]) ? 0 : min(state[pitch+e]+1,1000000000);
         if(count) tags[e]=hit*experts+e;
         if(!e){
-            plan->active=plan->hits=0;*miss=jobs;
+            plan->active=plan->hits=0;*miss=groups;
             if(route.packet) route.packet->hits=route.packet->active=0;
         }
     } else {
@@ -75,7 +98,7 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
         tags[e]=route.publish(rank,tag,plan->hits,plan->active,slots);
         int bypass=__syncthreads_count(count && (tag & (1<<15)));
         int fused=__syncthreads_count(count && (tag & (1<<14)));
-        if(!e){counters[4]+=bypass; counters[5]+=fused; *miss=cold+jobs;}
+        if(!e){counters[4]+=bypass; counters[5]+=fused; *miss=cold+groups;}
     }
     if(count) offsets[rank]=size;
     __syncthreads();

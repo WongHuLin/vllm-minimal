@@ -27,7 +27,7 @@ def setup(model, handler):
     handler.cpu_pack_seconds = perf_counter() - started
     handler.cpu_pack_bytes = sum(x.nbytes for x in handler.cpu_packed)
     handler.cpu_allow = torch.ones(128, device=model.device, dtype=torch.int32)
-    handler.cpu_counters = torch.zeros(9, device=model.device, dtype=torch.int32)
+    handler.cpu_counters = torch.zeros(13, device=model.device, dtype=torch.int32)
     handler.cpu_stats = torch.empty(4, dtype=torch.float32, device='cpu')
     handler.cpu_team = CPUExperts(first, sibling)
     handler.cpu_team.__enter__()
@@ -55,7 +55,7 @@ def finish(handler):
 
 
 def extra(handler):
-    routes, experts, attempted, split, bypass, fused, active, single, multi = handler.cpu_counters.tolist()
+    routes, experts, attempted, split, bypass, fused, active, single, multi, repeated, repeated_rows, peak, dynamic = handler.cpu_counters.tolist()
     misses = int(handler.miss[:handler.step].sum().item())
     assert 0 <= experts <= routes and experts <= misses and 0 <= split <= attempted
     assert single+multi==bypass and active>=misses
@@ -64,5 +64,6 @@ def extra(handler):
                 cpu_eligible_calls=attempted, cpu_split_calls=split,
                 cpu_pack_bytes=handler.cpu_pack_bytes, cpu_pack_seconds=handler.cpu_pack_seconds,
                 cpu_first=handler.cpu_team.first_cpu, cpu_smt_offset=handler.cpu_team.sibling_offset,
-                cpu_route_limit=12, cpu_pinned_mailbox_bytes=1049616,
+                cpu_multi_experts=repeated,cpu_multi_routes=repeated_rows,cpu_peak_routes=peak,
+                cpu_dynamic_calls=dynamic,cpu_route_limit=24, cpu_pinned_mailbox_bytes=1049632,
                 cpu_aux_device_bytes=handler.cpu_allow.nbytes + handler.cpu_counters.nbytes)
