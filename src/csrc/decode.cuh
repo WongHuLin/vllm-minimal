@@ -5,7 +5,7 @@ namespace {
 template<bool SplitCPU>
 __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int* state,
         float* heat, int* last, int step, int* miss, int* counters, const int* allow,
-        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, ready::Route route) {
+        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, ready::Route route, Scores policy) {
     constexpr int M=16;
     using Scan=cub::BlockScan<int,experts>;
     __shared__ typename Scan::TempStorage scratch;
@@ -29,8 +29,10 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
     for(int j=0;j<m;j++){
         float h=__fadd_rn(__fmul_rn(heat[128*j+e],0.9170040432f),float((mask>>j)&1));
         heat[128*j+e]=h;
-        if(SplitCPU) hsum=__fadd_rn(hsum,h);
+        if(SplitCPU || policy.ema) hsum=__fadd_rn(hsum,h);
     }
+    int logical=__syncthreads_count(count>0);
+    if (!e && policy.totals) policy.totals[0]+=logical;
     int jobs=0;
     if constexpr(SplitCPU) {
         bool eligible=!holes && hit<0 && count==1 && allow[e] && hsum<=1.5f;
@@ -67,7 +69,8 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
             if(route.packet) route.packet->hits=route.packet->active=0;
         }
     } else {
-        rank=plan_slots(size,slots,state,plan,pitch,count,M);
+        rank=policy.ema ? plan_ema(count,slots,state,plan,pitch,M,policy.index?policy.sum(e):hsum,policy)
+                        : plan_slots(size,slots,state,plan,pitch,count,M);
         int tag=plan->owner[e];
         tags[e]=route.publish(rank,tag,plan->hits,plan->active,slots);
         int bypass=__syncthreads_count(count && (tag & (1<<15)));

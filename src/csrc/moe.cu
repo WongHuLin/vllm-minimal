@@ -75,6 +75,10 @@ struct Observe {
     int64_t step, layer;
     bool dma;
     long long *trace,*host_trace;
+    const float* live;
+    const int* index;
+    int rows;
+    bool ema;
 };
 
 TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
@@ -132,7 +136,8 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         check(o.heat, x, ScalarType::Float, {48,batch,128});
         check(o.last, x, ScalarType::Int, {48,128});
         check(o.miss, x, ScalarType::Int, {o.miss.size(0),48});
-        check(o.counters, x, ScalarType::Int, {6});
+        STD_TORCH_CHECK(o.counters.numel()==6 || o.counters.numel()==9,"Counters shape");
+        check(o.counters, x, ScalarType::Int, {o.counters.numel()});
         active_batch = batch;
         active_heat = o.heat.mutable_data_ptr<float>() + o.layer*batch*128;
         if (!decode) observe<<<batch,128,0,stream>>>(ids.const_data_ptr<int>(), o.starts.const_data_ptr<int>(),
@@ -148,13 +153,16 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto transfer = dma ? &ready::resources(x.get_device_index(),stream) : nullptr;
     ready::Ticket ticket{transfer,state.mutable_data_ptr<int>(),slots};
     ready::Route route{dma ? transfer->device : nullptr,addresses.const_data_ptr<int>()};
+    Scores policy{active_heat, observer?observer->live:nullptr, observer?observer->index:nullptr,
+                  observer && observer->index ? observer->rows:active_batch,active_batch,
+                  observer && observer->counters.numel()==9?counters+6:nullptr,dma && observer->ema};
     if (decode) {
         auto compact = split ? compact_decode<true> : compact_decode<false>;
         compact<<<1, experts, 0, stream>>>(ids.const_data_ptr<int>(),m,slots,pitch,
             state.mutable_data_ptr<int>(),active_heat,
             observer->last.mutable_data_ptr<int>()+observer->layer*experts,
             observer->step,miss,counters,split?split->allow.const_data_ptr<int>():nullptr,
-            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan,route);
+            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan,route,policy);
         cuda_check(cudaGetLastError());
         if(split) {
             gather_inputs<<<split->limit,256,0,stream>>>(static_cast<const int4*>(x.const_data_ptr()),
@@ -203,7 +211,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto routed = split ? split->entries : make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     if (!decode) cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size, miss, split != nullptr, counters,route));
+                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size, miss, split != nullptr, counters,route,policy));
     cudaEvent_t desc_ready=nullptr;
     if (dma) {
         if (split && decode) desc_ready=cpu->ready;
@@ -258,16 +266,26 @@ TorchTensor offline_forward(const TorchTensor& x, const TorchTensor& logits,
                             int64_t step, int64_t layer, const TorchTensor& packed, const TorchTensor& allow,
                             const TorchTensor& stats, const TorchTensor& counters,
                             int64_t policy, const std::optional<TorchTensor>& trace,
-                            const std::optional<TorchTensor>& host_trace, bool gpu_probe) {
-    STD_TORCH_CHECK(policy==0 || policy==1,"Unknown DMA policy");
+                            const std::optional<TorchTensor>& host_trace, bool gpu_probe,
+                            const std::optional<TorchTensor>& live, const std::optional<TorchTensor>& index) {
+    STD_TORCH_CHECK(policy>=0 && policy<=2,"Unknown DMA policy");
     if (trace) check(*trace,x,ScalarType::Long,{2,144,4});
     if (host_trace) {
         STD_TORCH_CHECK(host_trace->device().is_cpu(),"CPU profile buffer required");
         check(*host_trace,*host_trace,ScalarType::Long,{8});
     }
+    STD_TORCH_CHECK(live.has_value()==index.has_value() && layer>=0 && layer<48,"Invalid live rows");
+    int rows=live?live->size(1):0;
+    if(live) {
+        STD_TORCH_CHECK(rows>=heat.size(1) && rows<=32,"Invalid live count");
+        check(*live,x,ScalarType::Float,{48,rows,128});
+        check(*index,x,ScalarType::Int,{rows});
+    }
     Observe obs{starts, heat, last, miss, counters, step, layer, bool(policy),
                 trace ? static_cast<long long*>(trace->mutable_data_ptr()) : nullptr,
-                host_trace ? static_cast<long long*>(host_trace->mutable_data_ptr()) : nullptr};
+                host_trace ? static_cast<long long*>(host_trace->mutable_data_ptr()) : nullptr,
+                live?live->const_data_ptr<float>()+layer*rows*128:nullptr,
+                index?index->const_data_ptr<int>():nullptr,rows,policy==1};
     if (gpu_probe || addresses.size(0)==experts || x.size(0)>32 || x.size(0)<16)
         return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, nullptr, &obs);
     auto entries=torch::stable::empty({x.size(0)*8, 2048}, ScalarType::Half, std::nullopt, x.device());
@@ -280,7 +298,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
           "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct, Tensor starts, "
           "Tensor(c!) heat, Tensor(d!) last, Tensor(e!) miss, int step, int layer, Tensor packed, "
           "Tensor allow, Tensor(f!) stats, Tensor(g!) counters, int dma=1, "
-          "Tensor(h!)? trace=None, Tensor(i!)? host_trace=None, bool gpu_probe=False) -> Tensor");
+          "Tensor(h!)? trace=None, Tensor(i!)? host_trace=None, bool gpu_probe=False, Tensor? live=None, Tensor? index=None) -> Tensor");
     m.def("cpu_open(Tensor anchor, int first, int sibling) -> ()");
     m.def("cpu_close(Tensor anchor) -> ()");
     m.def("moe_cpu(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "

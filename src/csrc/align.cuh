@@ -51,6 +51,8 @@ __device__ int rank_key(const int* keys, int i, int count) {
     return rank;
 }
 
+#include "ema.cuh"
+
 // Order hits by logical slot, then misses by ID. List slots in the same
 // hit order followed by inactive slots (oldest first). Reuse this list
 // cyclically only after a complete wave has consumed the previous weights.
@@ -99,7 +101,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
 
 // Counts become absolute starting positions for each (tile, expert).
 __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state,
-                             int pitch, bool direct, int block_size, int* miss, bool split, int* counters, ready::Route route) {
+                             int pitch, bool direct, int block_size, int* miss, bool split, int* counters, ready::Route route, Scores policy) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -118,7 +120,8 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
         state[pitch + e] = size ? 0 : min(state[pitch + e] + 1, 1000000000);
         plan->owner[e] = e * (experts + 1);
     } else {
-        rank = plan_slots(size, slots, state, plan, pitch, total, block_size);
+        rank = policy.ema ? plan_ema(total,slots,state,plan,pitch,block_size,policy.sum(e),policy)
+                          : plan_slots(size, slots, state, plan, pitch, total, block_size);
     }
     __shared__ int offsets[experts];
     offsets[rank] = size;
@@ -128,7 +131,9 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
     __syncthreads();
     int via_host = __syncthreads_count(!direct && size && (plan->owner[e] & (1 << 15)));
     int fused = __syncthreads_count(!direct && size && (plan->owner[e] & (1 << 14)));
+    int logical=__syncthreads_count(total>0);
     if (!e && miss) {
+        if (policy.totals) policy.totals[0]+=logical+(split ? *miss:0);
         counters[4] += via_host;
         counters[5] += fused;
         const int gpu_misses = direct ? 0 : plan->active - plan->hits;
@@ -162,12 +167,12 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
                        Plan* plan, int* work, int slots, int* state,
-                       int pitch, bool direct, int block_size, int* miss, bool split, int* counters, ready::Route route) {
+                       int pitch, bool direct, int block_size, int* miss, bool split, int* counters, ready::Route route, Scores policy) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size, miss, split, counters, route);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size, miss, split, counters, route, policy);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, plan, block_size);
     return cudaGetLastError();
 }

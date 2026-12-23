@@ -63,6 +63,17 @@ class LLM:
     def _step(self, chunks, offsets, lengths):
         ctrl = self.ctrl
         ctrl.before(self.pool)
+        forward = ops.moe_offline
+        # On mixed batches only, V4 may schedule a subset or a permutation.
+        # Use the updated rows in exactly the same request order as quote.cu.
+        if ctrl.heat is not ctrl.all_heat:
+            from functools import partial
+            ids, _, scheduled = self.pool._pending
+            current = [-1] * len(ids)
+            for i, row in enumerate(scheduled):
+                current[row] = i
+            index = torch.tensor(current, device=self.device, dtype=torch.int32)
+            forward = partial(forward, live=ctrl.all_heat, index=index)
         pages = self.pool.reserve(lengths)
         sizes = list(map(len, chunks))
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
@@ -87,7 +98,7 @@ class LLM:
             attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.moe_offline(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i),
+            x = forward(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i),
                                 starts, ctrl.heat, ctrl.last, ctrl.miss, ctrl.step, i, ctrl.cpu_packed[i],
                                 ctrl.cpu_allow, ctrl.cpu_stats, ctrl.cpu_counters)
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
