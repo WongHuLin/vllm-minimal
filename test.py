@@ -76,27 +76,49 @@ class TestGreedy(unittest.TestCase):
 
     @torch.inference_mode()
     def test_expert_cache(self):
-        # Force all experts through progressively smaller noncontiguous banks.
-        p, layer = self.model.pool, self.model.layers[0]
-        x = torch.randn(16, 2048, device="cuda", dtype=torch.float16)
-        gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
-        def run():
-            return torch.ops.vmini.moe(x, gate.clone(), *layer.w13, *layer.w2, *p.layer(0))
+        # Exercise the actual GPU planner with non-adjacent W13 units. Heat
+        # and slot owners are checked independently of the numerical result.
+        layer = self.model.layers[0]
+        slots = 96
+        units = torch.arange(3 * slots, dtype=torch.int32, device="cuda").view(3, slots).T.contiguous()
+        arena = self.model.pool.arena.new_empty((3 * slots, 196608))
+        state = units.new_zeros((2, 128))
+        state[0].fill_(-2)
+        state[0, :slots] = -1
+        heat = state[1].view(torch.float32)
+        def run(ids):
+            m = len(ids)
+            gate = torch.zeros(m, 128, device="cuda", dtype=torch.half)
+            gate.scatter_(1, torch.tensor(ids, device="cuda"), 8)
+            x = torch.randn(m, 2048, device="cuda", dtype=torch.float16)
+            def apply(bank):
+                return torch.ops.vmini.moe(x, gate.clone(), *layer.w13, *layer.w2, *bank)
+            ref = apply(self.model.pool.layer(0))
+            y = apply((units, state, arena))
+            self.assertTrue(torch.equal(y.view(torch.int16), ref.view(torch.int16)))
 
-        ref = run()
-        p.begin(1)
-        try:
-            for slots in (127, 96, 32, 7, 1):
-                p.reserve([16 * 72 * (128 - slots)])
-                self.assertEqual(p.slots[0], slots)
-                self.assertTrue(torch.equal(run().view(torch.int16), ref.view(torch.int16)))
-                ids = p.state[0, 0, :slots].long().cpu()
-                self.assertEqual(ids.unique().numel(), slots)
-                packed = p.arena[p.units[0, :slots].long()].cpu()
-                self.assertTrue(torch.equal(packed[:, :2].flatten(1), layer.w13[0][ids].flatten(1)))
-                self.assertTrue(torch.equal(packed[:, 2], layer.w2[0][ids].flatten(1)))
-        finally:
-            p.release([])
+        run(torch.arange(96).view(12, 8).tolist())
+        self.assertEqual(state[0, :96].tolist(), list(range(96)))
+        self.assertTrue(torch.allclose(heat[:96], torch.full_like(heat[:96], 1/96)))
+        heat.fill_(0)
+        heat[:96] = 1.0
+        # Single-use cold experts bypass; the resident bank stays intact.
+        run([list(range(96, 104))])
+        self.assertEqual(state[0, :96].tolist(), list(range(96)))
+        self.assertAlmostEqual(heat[0].item(), 0.94, places=6)
+        self.assertAlmostEqual(heat[96].item(), 0.125, places=6)
+        # Protect a hit. Repeated misses are admitted in ID order.
+        run([[0, 99, 98, 97, 96, 111, 112, 113]] * 2)
+        self.assertEqual(state[0, :8].tolist(), [0, 96, 97, 98, 99, 111, 112, 113])
+        run(torch.arange(128).view(16, 8).tolist())
+        owners = state[0, :slots].long().cpu()
+        self.assertEqual(owners.unique().numel(), slots)
+        packed = arena[units.long()].cpu()
+        self.assertTrue(torch.equal(packed[:, :2].flatten(1), layer.w13[0][owners].flatten(1)))
+        self.assertTrue(torch.equal(packed[:, 2], layer.w2[0][owners].flatten(1)))
+        before = heat.clone()
+        run(torch.arange(128).view(16, 8).repeat(9, 1).tolist())
+        self.assertTrue(torch.equal(before, heat))
 
     @torch.inference_mode()
     def test_marlin_tile_boundaries(self):
@@ -107,7 +129,8 @@ class TestGreedy(unittest.TestCase):
         # Use the 16-row kernels as reference. Force non-adjacent W13 units
         # and repeated slot reuse in each of the larger MoE launches.
         ids = torch.arange(21, device="cuda", dtype=torch.int32).view(3, 7).T.contiguous()
-        state = ids.new_full((2, 7), -1)
+        state = ids.new_zeros((2, 128))
+        state[0].fill_(-1)
         arena = self.model.pool.arena.new_empty((21, self.model.pool.arena.size(1)))
         def moe(a, g, bank):
             return ops.moe(a, g, *layer.w13, *layer.w2, *bank)
@@ -135,68 +158,38 @@ class TestPool(unittest.TestCase):
         cls.model = LLM(os.environ["MODEL"], kv_base_pages=1)
 
     @torch.inference_mode()
-    def test_00_resident_ages_and_returned_holes(self):
+    def test_00_tail_and_reuse(self):
         p = self.model.pool
-        self.assertEqual(p.first_direct, 0)
-        p.begin(1)
-        try:
-            layer = self.model.layers[0]
-            x = torch.zeros(1, 2048, dtype=torch.float16, device="cuda")
-            gate = torch.arange(128, dtype=torch.float16, device="cuda").view(1, -1)
-            torch.ops.vmini.moe(x, gate, *layer.w13, *layer.w2, *p.layer(0))
-            self.assertTrue((p.state[0, 1, 120:] == 0).all())
-            self.assertTrue((p.state[0, 1, :120] == 1).all())
-            p.reserve([17])
-            self.assertEqual(p.first_direct, 1)
-            self.assertNotIn(119, p.state[0, 0].tolist())
-        finally:
-            p.release([])
-        self.assertEqual(p.first_direct, 1)
-        self.assertEqual(p.state[0, 0, -1].item(), -1)
-
-    @torch.inference_mode()
-    def test_round_robin_lru_and_reuse(self):
-        p = self.model.pool
-        gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
-        x = torch.randn(16, 2048, dtype=torch.float16, device="cuda")
-        def run(i):
-            l = self.model.layers[i]
-            return torch.ops.vmini.moe(x, gate.clone(), *l.w13, *l.w2, *p.layer(i))
-
-        # Activate every expert to fill any empty slots from previous tests.
-        for i in range(48):
-            run(i)
-        ref = run(1)
-        p.state[0, 1, 4] = 20
-        p.state[32, 1, 3] = 100  # older, but not its turn
-        p.state[1, 1, 6] = 30
         old = p.units.clone()
-        p.begin(3)
+        p.begin(32)
         try:
-            p.reserve([1, 1, 1])  # one base page, two borrowed slots
-            self.assertEqual(p.slots, [127] * 2 + [128] * 46)
-            self.assertEqual(p.pairs[1:].flatten().tolist(), [*old[0, 4].tolist(), old[1, 6, 0].item()])
-            self.assertEqual(len(p.free), 2)
-            p.reserve([17, 1, 1])
-            self.assertEqual((p.borrowed, len(p.free)), (2, 0))
-            p.reserve([33, 1, 1])
-            self.assertEqual(p.slots, [127] * 3 + [128] * 45)
-            live = p.pairs.flatten().long()
-            p.storage[live] = 37
-            self.assertTrue(torch.equal(ref.view(torch.int16), run(1).view(torch.int16)))
-            self.assertTrue((p.storage[live] == 37).all())
-            keep = p.pairs[1:3].clone()
+            p.reserve([16] * 32)
+            self.assertEqual(p.history[:4], [(18, s) for s in (127, 126, 125, 124)])
+            self.assertTrue(torch.equal(p.pairs.flatten()[2:14], old[18, 124:128].flip(0).flatten()))
+            self.assertFalse(p.direct[18])
+            self.assertEqual(p.slots[18], 124)
+            # Occupied KV must survive an MoE miss and partial return.
+            p.storage[p.pairs.flatten().long()] = 37
+            x = torch.randn(16, 2048, device="cuda", dtype=torch.float16)
+            gate = torch.eye(16, dtype=torch.float16, device="cuda").repeat_interleave(8, 1)
+            l = self.model.layers[18]
+            y = torch.ops.vmini.moe(x, gate.clone(), *l.w13, *l.w2, *p.layer(18))
+            saved = p.pairs[1:3].clone()
             p.release([1, 2])
-            self.assertTrue(torch.equal(p.pairs, keep))
-            self.assertEqual(p.slots, [127] + [128] * 47)
-            self.assertEqual(p.state[1, 0, 127].item(), -1)
-            self.assertTrue(torch.equal(ref.view(torch.int16), run(1).view(torch.int16)))
-            self.assertTrue((p.storage[keep.flatten().long()] == 37).all())
-            all_units = torch.cat((p.units[p.state[:, 0] != -2].flatten(), keep.flatten(), p.free))
+            self.assertTrue(torch.equal(p.pairs, saved))
+            self.assertEqual(p.borrowed, 1)
+            self.assertEqual(p.state[18, 0, 126].item(), -1)
+            z = torch.ops.vmini.moe(x, gate.clone(), *l.w13, *l.w2, *p.layer(18))
+            self.assertTrue(torch.equal(y.view(torch.int16), z.view(torch.int16)))
+            self.assertTrue((p.storage[saved.flatten().long()] == 37).all())
+            all_units = torch.cat((p.units[p.state[:, 0] != -2].flatten(), saved.flatten(), p.free))
             self.assertEqual(all_units.unique().numel(), len(p.storage))
             self.assertEqual(all_units.numel(), len(p.storage))
         finally:
             p.release([])
+        self.assertEqual(p.slots, [128] * 48)
+        self.assertFalse(p.direct[18])
+        self.assertEqual(p.state[18, 0, -1].item(), -1)
 
     @torch.inference_mode()
     def test_page_locality_and_partial_release(self):
@@ -239,30 +232,13 @@ class TestPool(unittest.TestCase):
             p.release([])
 
     @torch.inference_mode()
-    def test_round_boundary(self):
-        p = self.model.pool
-        p.begin(2)
-        try:
-            p.reserve([48 * 16, 24 * 16])  # 71 pages above base, 48 slots
-            self.assertEqual(p.slots, [127] * 48)
-            p.reserve([48 * 16, 26 * 16])  # start a second round
-            self.assertEqual(p.slots, [126] + [127] * 47)
-            p.release([0])  # reverse across the round boundary
-            self.assertEqual(p.slots, [127] * 32 + [128] * 16)
-            p.reserve([49 * 16])
-            self.assertEqual(p.slots, [127] * 32 + [128] * 16)
-            p.reserve([50 * 16])
-            self.assertEqual(p.slots, [127] * 33 + [128] * 15)
-        finally:
-            p.release([])
-
-    @torch.inference_mode()
     def test_capacity_and_failure(self):
         p = self.model.pool
         p.begin(1)
         try:
             p.reserve([16 * p.capacity])
-            self.assertEqual(p.slots, [1] * 48)
+            self.assertEqual(sum(p.slots), 4608)
+            self.assertEqual(p.borrowed, 1536)
             with self.assertRaises(ValueError):
                 p.reserve([16 * p.capacity + 1])
             with self.assertRaises(ValueError):

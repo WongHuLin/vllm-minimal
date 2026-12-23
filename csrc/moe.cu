@@ -17,6 +17,7 @@ __global__ void fill_slots(const int4* host, int4* cache, const Plan* plan, int 
     const int end = min(last, plan->active);
     for (int r = max(first, plan->hits) + blockIdx.y; r < end; r += gridDim.y) {
         int tag = plan->load[r];
+        if (tag / experts == experts) continue;
         auto src = host + (tag % experts) * stride;
         for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += gridDim.x * blockDim.x) {
             int id = units[3 * (tag / experts) + i / unit];
@@ -55,7 +56,7 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     check(x, x, ScalarType::Half, {m, 2048});
     check(logits, x, ScalarType::Half, {m, 128});
     const int slots = addresses.size(0), pitch = state.size(1);
-    STD_TORCH_CHECK(slots > 0 && slots <= pitch && pitch <= experts, "Invalid expert slots");
+    STD_TORCH_CHECK(slots > 0 && slots <= pitch && pitch == experts, "Invalid expert slots");
     STD_TORCH_CHECK(!direct || slots == experts, "Incomplete resident bank");
     check(addresses, x, ScalarType::Int, {slots, 3});
     check(state, x, ScalarType::Int, {2, pitch});
@@ -89,6 +90,10 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     const int smem = block_size * 16 + marlin_smem(block_size);
     auto bank = static_cast<int4*>(arena.mutable_data_ptr());
     const int num_units = arena.size(0), limit = std::min(experts, n);
+    // Match the legacy short-chunk and decode selection boundaries.
+    const bool online = slots < experts && (m <= 32 ||
+        (slots >= 32 && slots <= 96 && m <= (slots == 64 ? 256 : std::min(128, 2 * slots))));
+    const int wave = online ? experts : slots;
     auto gemm = [&](const TorchTensor& a, const TorchTensor& s, TorchTensor& y,
                     int width, int k, const int4* host, bool down) {
         // W2 is one unit. Only untouched W13 banks guarantee adjacent units.
@@ -97,18 +102,18 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
                     : block_size == 32 ? expert_kernel<2>(flat) : expert_kernel<1>(flat);
         // Each slot contains two W13 unit IDs followed by one W2 unit ID.
         auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
-        for (int first = 0; first < limit; first += slots) {
+        for (int first = 0; first < limit; first += wave) {
             if (!direct) {
                 dim3 grid(32, std::min(8, slots));
-                fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + slots,
+                fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + wave,
                                                     width * k / 32, units, num_units);
                 cuda_check(cudaGetLastError());
             }
             kernel<<<144, 128, smem, stream>>>(
-                static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units,
+                static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units, host,
                 static_cast<int4*>(y.mutable_data_ptr()), nullptr, nullptr, nullptr,
                 static_cast<const int4*>(s.const_data_ptr()), nullptr, nullptr,
-                rows, owners, plan->begin + first / slots, weights.const_data_ptr<float>(), down ? 1 : 8, down,
+                rows, owners, plan->begin + first / wave, weights.const_data_ptr<float>(), down ? 1 : 8, down,
                 down ? n : m, width, k, nullptr, false, false, true);
             cuda_check(cudaGetLastError());
         }
@@ -118,7 +123,7 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     auto routed = make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size));
+                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), online, direct, block_size));
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
     using Half = c10::Half;
     using Pair = vllm::PackedTypeConverter<Half>::Type;
