@@ -99,7 +99,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
 
 // Counts become absolute starting positions for each (tile, expert).
 __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state,
-                             int pitch, bool direct, int block_size, int* miss, bool split, int* counters) {
+                             int pitch, bool direct, int block_size, int* miss, bool split, int* counters, ready::Route route) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -134,8 +134,13 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
         const int gpu_misses = direct ? 0 : plan->active - plan->hits;
         *miss = gpu_misses + via_host + (split ? *miss : 0);
     }
+    if (route.packet) {
+        plan->owner[e]=route.publish(rank,plan->owner[e],plan->hits,plan->active,slots);
+    }
     offsets[e] = base;
-    if (e % slots == 0) plan->begin[e / slots] = base;
+    if (route.packet) {
+        if (!e) {plan->begin[0]=0;plan->begin[1]=end;}
+    } else if (e % slots == 0) plan->begin[e / slots] = base;
     if (!e) plan->begin[(experts + slots - 1) / slots] = end;
     __syncthreads();
     base = offsets[rank];
@@ -157,12 +162,12 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
                        Plan* plan, int* work, int slots, int* state,
-                       int pitch, bool direct, int block_size, int* miss, bool split, int* counters) {
+                       int pitch, bool direct, int block_size, int* miss, bool split, int* counters, ready::Route route) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size, miss, split, counters);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size, miss, split, counters, route);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, plan, block_size);
     return cudaGetLastError();
 }

@@ -5,7 +5,7 @@ namespace {
 template<bool SplitCPU>
 __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int* state,
         float* heat, int* last, int step, int* miss, int* counters, const int* allow,
-        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan) {
+        int limit, int2* list, Mailbox* box, int* sorted, int* owners, Plan* plan, ready::Route route) {
     constexpr int M=16;
     using Scan=cub::BlockScan<int,experts>;
     __shared__ typename Scan::TempStorage scratch;
@@ -62,11 +62,14 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
         // Includes banks with inactive holes. No victim sort or cache writes.
         if(e<slots) state[pitch+e]=(old>=0 && masks[old]) ? 0 : min(state[pitch+e]+1,1000000000);
         if(count) tags[e]=hit*experts+e;
-        if(!e){plan->active=plan->hits=0;*miss=jobs;}
+        if(!e){
+            plan->active=plan->hits=0;*miss=jobs;
+            if(route.packet) route.packet->hits=route.packet->active=0;
+        }
     } else {
         rank=plan_slots(size,slots,state,plan,pitch,count,M);
         int tag=plan->owner[e];
-        tags[e]=tag;
+        tags[e]=route.publish(rank,tag,plan->hits,plan->active,slots);
         int bypass=__syncthreads_count(count && (tag & (1<<15)));
         int fused=__syncthreads_count(count && (tag & (1<<14)));
         if(!e){counters[4]+=bypass; counters[5]+=fused; *miss=cold+jobs;}
@@ -77,7 +80,9 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
     Scan(scratch).ExclusiveSum(offsets[e],base,end);
     __syncthreads();
     offsets[e]=base;
-    if(e%slots==0) plan->begin[e/slots]=base;
+    if(route.packet) {
+        if(!e){plan->begin[0]=0; plan->begin[1]=end;}
+    } else if(e%slots==0) plan->begin[e/slots]=base;
     if(!e) plan->begin[(experts+slots-1)/slots]=end;
     __syncthreads();
     int offset=count ? offsets[rank] : 0;

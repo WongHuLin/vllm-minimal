@@ -161,11 +161,11 @@ struct Split {
         cuda_check(cudaEventRecord(c.ready, c.stream));
     }
 
-    void finish(const float* weights, const int2* list) const {
+    void finish(const float* weights, const int2* list, bool waited=false) const {
         auto& c = *cpu;
         // Resident GPU computation is already queued. The ready event also
         // fences the previous call's use of this stream-local mailbox.
-        cuda_check(cudaEventSynchronize(c.ready));
+        if (!waited) cuda_check(cudaEventSynchronize(c.ready));
         int n = c.host->jobs;
         STD_TORCH_CHECK(n >= 0 && n <= limit, "Invalid CPU job count");
         const void* rows[128];

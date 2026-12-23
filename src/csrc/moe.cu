@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from MoE Infer's invariant MoE launcher. Each route keeps its ID.
 #define MARLIN_NAMESPACE_NAME mini_moe
+#include "ready.cuh"
 #include "moe.h"
 #include "common.h"
 #include "align.cuh"
@@ -9,6 +10,7 @@
 #include "silu.cuh"
 #include "cpu_bridge.cuh"
 #include "decode.cuh"
+#include "stage.cuh"
 
 // Each missing expert is read once per matrix, even for a long prefill.
 __global__ void fill_slots(const int4* host, int4* cache, const Plan* plan, int first, int last,
@@ -71,6 +73,8 @@ __global__ void observe(const int* ids, const int* starts, float* heat, int* las
 struct Observe {
     const TorchTensor &starts, &heat, &last, &miss, &counters;
     int64_t step, layer;
+    bool dma;
+    long long *trace,*host_trace;
 };
 
 TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
@@ -140,13 +144,17 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto gate_up = make(n, 1536, ScalarType::Half);
     auto jobs = split ? make(1, 129 * 2, ScalarType::Int) : ids;
     auto list = static_cast<int2*>(jobs.mutable_data_ptr());
+    const bool dma = observer && observer->dma && !direct;
+    auto transfer = dma ? &ready::resources(x.get_device_index(),stream) : nullptr;
+    ready::Ticket ticket{transfer,state.mutable_data_ptr<int>(),slots};
+    ready::Route route{dma ? transfer->device : nullptr,addresses.const_data_ptr<int>()};
     if (decode) {
         auto compact = split ? compact_decode<true> : compact_decode<false>;
         compact<<<1, experts, 0, stream>>>(ids.const_data_ptr<int>(),m,slots,pitch,
             state.mutable_data_ptr<int>(),active_heat,
             observer->last.mutable_data_ptr<int>()+observer->layer*experts,
             observer->step,miss,counters,split?split->allow.const_data_ptr<int>():nullptr,
-            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan);
+            split?split->limit:0,list,split?cpu->device:nullptr,rows,owners,plan,route);
         cuda_check(cudaGetLastError());
         if(split) {
             gather_inputs<<<split->limit,256,0,stream>>>(static_cast<const int4*>(x.const_data_ptr()),
@@ -163,14 +171,15 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
                     int width, int k, const int4* host, bool down) {
         // W2 is one unit. Only untouched W13 banks guarantee adjacent units.
         const bool flat = direct || down;
-        auto kernel = block_size == 48 ? expert_kernel<3>(flat, slots == experts)
-                    : block_size == 32 ? expert_kernel<2>(flat, slots == experts) : expert_kernel<1>(flat, slots == experts);
+        auto kernel = block_size == 48 ? expert_kernel<3>(flat, !dma && slots == experts)
+                    : block_size == 32 ? expert_kernel<2>(flat, !dma && slots == experts) : expert_kernel<1>(flat, !dma && slots == experts);
         // Each slot contains two W13 unit IDs followed by one W2 unit ID.
         auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
-        for (int first = 0; first < limit; first += slots) {
+        auto trace = observer && observer->trace ? observer->trace + (down ? 144*4 : 0) : nullptr;
+        for (int first = 0; first < (dma ? 1 : limit); first += slots) {
             // With <=16 input rows a missing expert fits one M tile. Partial
             // banks fuse that write (or bypass it); no explicit transfer remains.
-            if (!direct && (slots == experts || m > 16)) {
+            if (!dma && !direct && (slots == experts || m > 16)) {
                 dim3 grid(32, std::min(8, slots));
                 fill_slots<<<grid, 256, 0, stream>>>(host, bank, plan, first, first + slots,
                                                     width * k / 32, units, num_units);
@@ -178,6 +187,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
             }
             kernel<<<144, 128, smem, stream>>>(
                 static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units, host,
+                dma ? transfer->flags+(down?128:0) : nullptr,dma ? transfer->epoch : 0u,trace,
                 static_cast<int4*>(y.mutable_data_ptr()), nullptr, nullptr, nullptr,
                 static_cast<const int4*>(s.const_data_ptr()), nullptr, nullptr,
                 rows, owners, plan->begin + first / slots, weights.const_data_ptr<float>(), down ? 1 : 8, down,
@@ -189,7 +199,15 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto routed = split ? split->entries : make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     if (!decode) cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size, miss, split != nullptr, counters));
+                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size, miss, split != nullptr, counters,route));
+    cudaEvent_t desc_ready=nullptr;
+    if (dma) {
+        if (split && decode) desc_ready=cpu->ready;
+        else {
+            desc_ready=transfer->planned;
+            cuda_check(cudaEventRecord(desc_ready,stream));
+        }
+    }
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
     using Half = c10::Half;
     using Pair = vllm::PackedTypeConverter<Half>::Type;
@@ -199,7 +217,8 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         768, 0.f, 1.f, 0.f);
     cuda_check(cudaGetLastError());
     gemm(act, s2, routed, 2048, 768, host2, true);
-    if (split) split->finish(weights.const_data_ptr<float>(), list);
+    if (dma) ticket.submit(host13,host2,bank,num_units,desc_ready,observer->host_trace);
+    if (split) split->finish(weights.const_data_ptr<float>(), list, dma);
     vllm::moe::moe_sum_vec_kernel<Half, int, 8, false><<<m, 256, 0, stream>>>(
         static_cast<Half*>(y.mutable_data_ptr()), static_cast<const Half*>(routed.const_data_ptr()),
         m, 2048, 8 * 2048, 2048, nullptr, nullptr, 0, 0);
@@ -233,9 +252,19 @@ TorchTensor offline_forward(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& arena, bool direct, const TorchTensor& starts,
                             const TorchTensor& heat, const TorchTensor& last, const TorchTensor& miss,
                             int64_t step, int64_t layer, const TorchTensor& packed, const TorchTensor& allow,
-                            const TorchTensor& stats, const TorchTensor& counters) {
-    Observe obs{starts, heat, last, miss, counters, step, layer};
-    if (addresses.size(0)==experts || x.size(0)>32 || x.size(0)<16)
+                            const TorchTensor& stats, const TorchTensor& counters,
+                            int64_t policy, const std::optional<TorchTensor>& trace,
+                            const std::optional<TorchTensor>& host_trace, bool gpu_probe) {
+    STD_TORCH_CHECK(policy==0 || policy==1,"Unknown DMA policy");
+    if (trace) check(*trace,x,ScalarType::Long,{2,144,4});
+    if (host_trace) {
+        STD_TORCH_CHECK(host_trace->device().is_cpu(),"CPU profile buffer required");
+        check(*host_trace,*host_trace,ScalarType::Long,{8});
+    }
+    Observe obs{starts, heat, last, miss, counters, step, layer, bool(policy),
+                trace ? static_cast<long long*>(trace->mutable_data_ptr()) : nullptr,
+                host_trace ? static_cast<long long*>(host_trace->mutable_data_ptr()) : nullptr};
+    if (gpu_probe || addresses.size(0)==experts || x.size(0)>32 || x.size(0)<16)
         return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, nullptr, &obs);
     auto entries=torch::stable::empty({x.size(0)*8, 2048}, ScalarType::Half, std::nullopt, x.device());
     Split split{packed, allow, entries, stats, 12, false};
@@ -246,7 +275,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
     m.def("moe_offline(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
           "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct, Tensor starts, "
           "Tensor(c!) heat, Tensor(d!) last, Tensor(e!) miss, int step, int layer, Tensor packed, "
-          "Tensor allow, Tensor(f!) stats, Tensor(g!) counters) -> Tensor");
+          "Tensor allow, Tensor(f!) stats, Tensor(g!) counters, int dma=1, "
+          "Tensor(h!)? trace=None, Tensor(i!)? host_trace=None, bool gpu_probe=False) -> Tensor");
     m.def("cpu_open(Tensor anchor, int first, int sibling) -> ()");
     m.def("cpu_close(Tensor anchor) -> ()");
     m.def("moe_cpu(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "

@@ -87,7 +87,7 @@ def build(vllm, fa2, cutlass, out):
     lib = out / "ops.so"
     subprocess.run(["nvcc", "--shared", *objects, f"-L{TORCH / 'lib'}",
                     str(cpu), "-Xlinker", "-rpath", "-Xlinker", "$ORIGIN",
-                    "-ltorch_cpu", "-ltorch_cuda", "-lc10", "-lc10_cuda", "-o", lib], check=True)
+                    "-lcuda", "-ltorch_cpu", "-ltorch_cuda", "-lc10", "-lc10_cuda", "-o", lib], check=True)
     cpu.replace(ROOT / "vmini/cpu.so")
     lib.replace(ROOT / "vmini/ops.so")
 
