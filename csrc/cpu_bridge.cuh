@@ -22,7 +22,7 @@ __global__ void make_silu_table(half2* lut) {
 // The caller supplies eligible IDs. Reserve only complete missing experts,
 // never a prefix of a repeated expert. Remaining jobs take the V3 GPU path.
 __global__ void select_misses(int* ids, int n, const int* owner, int slots, const int* allow,
-                              int limit, int2* list, Mailbox* box) {
+                              int limit, int2* list, Mailbox* box, int* miss, int* counters) {
     __shared__ int count[128], take[128];
     int i = threadIdx.x;
     if (i < 128) {
@@ -41,6 +41,7 @@ __global__ void select_misses(int* ids, int n, const int* owner, int slots, cons
         }
     }
     __syncthreads();
+    const int groups = __syncthreads_count(i < 128 && take[i]);
     using Scan = cub::BlockScan<int, 256>;
     __shared__ typename Scan::TempStorage scratch;
     int rank, total;
@@ -48,6 +49,13 @@ __global__ void select_misses(int* ids, int n, const int* owner, int slots, cons
     if (!i) {
         list[0] = make_int2(total, 0);
         box->jobs = total;
+        if (miss) {
+            *miss = groups;
+            counters[0] += total;
+            counters[1] += groups;
+            counters[2]++;
+            if (total) counters[3]++;
+        }
     }
     if (i < n && take[e]) {
         list[rank + 1] = box->routes[rank] = make_int2(i, e);
@@ -133,11 +141,11 @@ struct Split {
         check(stats, stats, ScalarType::Float, {4});
     }
 
-    void submit(const TorchTensor& x, int* ids, const int* owners, int slots, int2* list, int4* gate) const {
+    void submit(const TorchTensor& x, int* ids, const int* owners, int slots, int2* list, int4* gate, int* miss, int* counters) const {
         auto& c = *cpu;
         if (profile) cuda_check(cudaEventRecord(c.start, c.stream));
         select_misses<<<1,256,0,c.stream>>>(ids, x.size(0)*8, owners, slots,
-            allow.const_data_ptr<int>(), limit, list, c.device);
+            allow.const_data_ptr<int>(), limit, list, c.device, miss, counters);
         cuda_check(cudaGetLastError());
         gather_inputs<<<limit ? limit : 1,256,0,c.stream>>>(static_cast<const int4*>(x.const_data_ptr()), list, c.device, gate);
         cuda_check(cudaGetLastError());

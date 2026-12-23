@@ -94,7 +94,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
 
 // Counts become absolute starting positions for each (tile, expert).
 __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state,
-                             int pitch, bool direct, int block_size) {
+                             int pitch, bool direct, int block_size, int* miss, bool split) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -121,6 +121,10 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
     int base, end;
     Scan(scratch).ExclusiveSum(offsets[e], base, end);
     __syncthreads();
+    if (!e && miss) {
+        const int gpu_misses = direct ? 0 : plan->active - plan->hits;
+        *miss = gpu_misses + (split ? *miss : 0);
+    }
     offsets[e] = base;
     if (e % slots == 0) plan->begin[e / slots] = base;
     if (!e) plan->begin[(experts + slots - 1) / slots] = end;
@@ -144,12 +148,12 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
                        Plan* plan, int* work, int slots, int* state,
-                       int pitch, bool direct, int block_size) {
+                       int pitch, bool direct, int block_size, int* miss, bool split) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size, miss, split);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, plan, block_size);
     return cudaGetLastError();
 }

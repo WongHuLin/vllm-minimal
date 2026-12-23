@@ -61,6 +61,8 @@ class LLM:
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).half()
 
     def _step(self, chunks, offsets, lengths):
+        ctrl = self.ctrl
+        ctrl.before(self.pool)
         pages = self.pool.reserve(lengths)
         sizes = list(map(len, chunks))
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
@@ -85,8 +87,11 @@ class LLM:
             attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.moe(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i))
+            x = ops.moe_offline(x, project(x, layer.gate), *layer.w13, *layer.w2, *self.pool.layer(i),
+                                starts, ctrl.heat, ctrl.last, ctrl.miss, ctrl.step, i, ctrl.cpu_packed[i],
+                                ctrl.cpu_allow, ctrl.cpu_stats, ctrl.cpu_counters)
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
+        ctrl.step += 1
         return project(x.index_select(0, starts[1:] - 1), self.head)
 
     @torch.inference_mode()

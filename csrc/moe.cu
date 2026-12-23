@@ -46,11 +46,33 @@ static auto expert_kernel(bool flat) {
     return flat ? expert_kernel<M, true>() : expert_kernel<M, false>();
 }
 
+// Observe each logical route before select_misses marks CPU-only positions.
+// Each request owns a private heat row. All writers publish the same step.
+__global__ void observe(const int* ids, const int* starts, float* heat, int* last, int step) {
+    int j = blockIdx.x, e = threadIdx.x;
+    float h = heat[128*j + e];
+    int seen = 0;
+    for (int t = starts[j]; t < starts[j+1]; ++t) {
+        int active = 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) active |= ids[t*8+k] == e;
+        h = __fadd_rn(__fmul_rn(h, 0.9170040432f), float(active));
+        seen |= active;
+    }
+    if (seen) atomicExch(last + e, step);
+    heat[128*j + e] = h;
+}
+
+struct Observe {
+    const TorchTensor &starts, &heat, &last, &miss, &counters;
+    int64_t step, layer;
+};
+
 TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& cpu13, const TorchTensor& s13,
                             const TorchTensor& cpu2, const TorchTensor& s2,
                             const TorchTensor& addresses, const TorchTensor& state,
-                            const TorchTensor& arena, bool direct, const Split* split) {
+                            const TorchTensor& arena, bool direct, const Split* split, const Observe* observer = nullptr) {
     const int m = x.size(0), n = m * 8;
     STD_TORCH_CHECK(m > 0 && m <= 16384, "Invalid MoE row count");
     check(x, x, ScalarType::Half, {m, 2048});
@@ -88,11 +110,28 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         ids.mutable_data_ptr<int>(), rows, m, 8, 0, 128, true, nullptr, 1.0, stream, nullptr);
     cuda_check(cudaGetLastError());
 
+    int *miss = nullptr, *counters = nullptr;
+    if (observer) {
+        const auto& o = *observer;
+        int batch = o.starts.size(0)-1;
+        STD_TORCH_CHECK(batch > 0 && batch <= 32 && o.layer >= 0 && o.layer < 48 &&
+                        o.step >= 0 && o.step < o.miss.size(0), "invalid V3 indices");
+        check(o.starts, x, ScalarType::Int, {batch+1});
+        check(o.heat, x, ScalarType::Float, {48,batch,128});
+        check(o.last, x, ScalarType::Int, {48,128});
+        check(o.miss, x, ScalarType::Int, {o.miss.size(0),48});
+        check(o.counters, x, ScalarType::Int, {4});
+        observe<<<batch,128,0,stream>>>(ids.const_data_ptr<int>(), o.starts.const_data_ptr<int>(),
+            o.heat.mutable_data_ptr<float>() + o.layer*batch*128, o.last.mutable_data_ptr<int>() + o.layer*128, o.step);
+        cuda_check(cudaGetLastError());
+        miss = o.miss.mutable_data_ptr<int>() + o.step*48 + o.layer;
+        counters = o.counters.mutable_data_ptr<int>();
+    }
     auto gate_up = make(n, 1536, ScalarType::Half);
     auto jobs = split ? make(1, 129 * 2, ScalarType::Int) : ids;
     auto list = static_cast<int2*>(jobs.mutable_data_ptr());
     if (split) split->submit(x, ids.mutable_data_ptr<int>(), state.const_data_ptr<int>(), slots, list,
-                             static_cast<int4*>(gate_up.mutable_data_ptr()));
+                             static_cast<int4*>(gate_up.mutable_data_ptr()), miss, counters);
     const int smem = block_size * 16 + marlin_smem(block_size);
     auto bank = static_cast<int4*>(arena.mutable_data_ptr());
     const int num_units = arena.size(0), limit = std::min(experts, n);
@@ -124,7 +163,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto routed = split ? split->entries : make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size));
+                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size, miss, split != nullptr));
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
     using Half = c10::Half;
     using Pair = vllm::PackedTypeConverter<Half>::Type;
@@ -161,7 +200,27 @@ TorchTensor hybrid_forward(const TorchTensor& x, const TorchTensor& logits,
     return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, &split);
 }
 
+TorchTensor offline_forward(const TorchTensor& x, const TorchTensor& logits,
+                            const TorchTensor& cpu13, const TorchTensor& s13,
+                            const TorchTensor& cpu2, const TorchTensor& s2,
+                            const TorchTensor& addresses, const TorchTensor& state,
+                            const TorchTensor& arena, bool direct, const TorchTensor& starts,
+                            const TorchTensor& heat, const TorchTensor& last, const TorchTensor& miss,
+                            int64_t step, int64_t layer, const TorchTensor& packed, const TorchTensor& allow,
+                            const TorchTensor& stats, const TorchTensor& counters) {
+    Observe obs{starts, heat, last, miss, counters, step, layer};
+    if (addresses.size(0)==experts || x.size(0)>32)
+        return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, nullptr, &obs);
+    auto entries=torch::stable::empty({x.size(0)*8, 2048}, ScalarType::Half, std::nullopt, x.device());
+    Split split{packed, allow, entries, stats, 128, false};
+    return experts_impl(x, logits, cpu13, s13, cpu2, s2, addresses, state, arena, direct, &split, &obs);
+}
+
 STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
+    m.def("moe_offline(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
+          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct, Tensor starts, "
+          "Tensor(c!) heat, Tensor(d!) last, Tensor(e!) miss, int step, int layer, Tensor packed, "
+          "Tensor allow, Tensor(f!) stats, Tensor(g!) counters) -> Tensor");
     m.def("cpu_open(Tensor anchor, int first, int sibling) -> ()");
     m.def("cpu_close(Tensor anchor) -> ()");
     m.def("moe_cpu(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
@@ -174,6 +233,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
 STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
     m.impl("cpu_open", TORCH_BOX(&cpu_open));
     m.impl("cpu_close", TORCH_BOX(&cpu_close));
+    m.impl("moe_offline", TORCH_BOX(&offline_forward));
     m.impl("moe_cpu", TORCH_BOX(&hybrid_forward));
     m.impl("moe", TORCH_BOX(&experts_forward));
 }
