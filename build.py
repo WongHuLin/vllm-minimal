@@ -62,6 +62,7 @@ def build(vllm, fa2, cutlass, out):
         CSRC / "dense.cu": [dense],
         CSRC / "moe.cu": [moe, src / "moe"],
         CSRC / "attention.cu": [fa2, cutlass],
+        CSRC / "dispatch.cu": [],
     }
 
     def compile_one(unit):
