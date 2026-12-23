@@ -12,50 +12,39 @@
    int4* C = C0;
 --- moe.h
 +++ moe.h
-@@ -54,3 +54,3 @@
-                                    // with a separate quantization scale
+@@ -55 +55 @@
 -          const bool is_zp_float   // is zero point of float16 type?
-+          const bool is_zp_float, const bool contiguous, const bool may_read
-           >
-@@ -58,3 +58,5 @@
-     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
++          const bool is_zp_float, const bool contiguous, const bool may_read, const bool profile_ready
+@@ -59 +59,3 @@
 -    const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
 +    int4* __restrict__ B,
 +    const int* unit_ids, int num_units, const int4* host_weights,
 +    const unsigned* flags, unsigned epoch, long long* trace,
-     int4* __restrict__ C,        // fp16 output buffer of shape mxn
-@@ -222,3 +224,3 @@
-                                    // with a separate quantization scale
+@@ -223 +225 @@
 -          const bool is_zp_float   // is zero point of float16 type?
-+          const bool is_zp_float, const bool contiguous, const bool may_read
-           >
-@@ -226,3 +228,5 @@
-     const int4* __restrict__ A,  // fp16 input matrix of shape mxk
++          const bool is_zp_float, const bool contiguous, const bool may_read, const bool profile_ready
+@@ -227 +229,3 @@
 -    const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
 +    int4* __restrict__ B,
 +    const int* unit_ids, int num_units, const int4* host_weights,
 +    const unsigned* flags, unsigned epoch, long long* trace,
-     int4* __restrict__ C,        // fp16 output buffer of shape mxn
-@@ -277,3 +281,7 @@
- 
+@@ -278 +282,5 @@
 -  int num_tokens_past_padded = num_tokens_past_padded_ptr[0];
 +  int begin = num_tokens_past_padded_ptr[0];
 +  int num_tokens_past_padded = num_tokens_past_padded_ptr[1] - begin;
 +  if (!num_tokens_past_padded) return;
 +  sorted_token_ids_ptr += begin;
 +  expert_ids_ptr += begin / (16 * thread_m_blocks);
-   constexpr int moe_block_size = m_block_size_8 ? 8 : (16 * thread_m_blocks);
-@@ -361,28 +369,10 @@
- 
+@@ -361,0 +370 @@
 +  // A CTA finishes the whole K reduction for every tile it owns.
-   int global_mn_tiles = parallel * n_tiles;
+@@ -363,2 +372,4 @@
 -  int part2_mn_tiles = global_mn_tiles;
 -  int part1_mn_iters = 0;
 +  int part2_mn_tiles = 0;
 +  int part1_mn_iters = div_ceil(
 +      max(global_mn_tiles - static_cast<int>(blockIdx.x), 0),
 +      static_cast<int>(gridDim.x));
-   bool in_part2 = false;
+@@ -366,22 +377 @@
 -
 -  // we use DP + two-tile SK here
 -  // part1: DP
@@ -79,23 +68,17 @@
 -    }
 -  }
 +  int iters = 0;
- 
-@@ -403,2 +393,7 @@
-   int64_t B_expert_off = 0;
+@@ -403,0 +394,5 @@
 +  constexpr int unit_size = 49152;  // 768 KiB in int4 vectors
 +  int4 *first_unit = B, *second_unit = B;
 +  const int4* cold_row = nullptr;
 +  bool read_only = false, hit = false;
-+  long long* times = trace ? trace+4*blockIdx.x : nullptr;
- 
-@@ -513,3 +508,4 @@
-     block_id = par_id;
++  long long* times = profile_ready ? trace+4*blockIdx.x : nullptr;
+@@ -514 +509,2 @@
 -    expert_id = expert_ids_ptr[block_id];
 +    int owner = expert_ids_ptr[block_id];
 +    expert_id = owner & 127;  // Scales stay in logical expert order.
- 
-@@ -519,3 +515,18 @@
- 
+@@ -520 +516,16 @@
 -    B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
 +    read_only = (owner & (1 << 15)) != 0;
 +    hit = !(owner & (ready::dma_bit | ready::host_bit | (1<<14)));
@@ -113,9 +96,7 @@
 +    assert(!contiguous || prob_k != 2048 || hi == lo + 1);
 +    first_unit = B + int64_t(lo) * unit_size;
 +    second_unit = B + int64_t(hi) * unit_size;
-     scales_ptr += (expert_id - old_expert_id) * scales_expert_stride;
-@@ -902,3 +913,13 @@
- 
+@@ -903 +914,11 @@
 -        cp_async4(&sh_b_stage[threads * i + threadIdx.x], &B[b_gl_idx]);
 +        int4* src = !contiguous && b_gl_idx >= unit_size
 +                               ? second_unit + (b_gl_idx - unit_size)
@@ -128,9 +109,7 @@
 +        } else {
 +          cp_async4(dst, src);
 +        }
-       }
-@@ -1944,2 +1965,10 @@
-         write_result(last);
+@@ -1944,0 +1966,8 @@
 +      if (times) {
 +        __syncthreads();
 +        if(!threadIdx.x) {
@@ -139,4 +118,3 @@
 +          times[3]=end;
 +        }
 +      }
-       slice_row = 0;

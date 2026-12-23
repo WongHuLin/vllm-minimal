@@ -39,18 +39,18 @@ static const int4* mapped(const TorchTensor& host, int k, int n) {
     return static_cast<const int4*>(ptr);
 }
 
-template<int M, bool Flat, bool MayRead=true>
+template<int M, bool Flat, bool MayRead=true, bool Profile=false>
 static auto expert_kernel() {
     constexpr auto fp16 = vllm::kFloat16.id();
-    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false, Flat, MayRead>;
+    return mini_moe::Marlin<fp16, vllm::kU4B8.id(), fp16, fp16, 128, M, 8, 4, false, 4, 8, false, Flat, MayRead, Profile>;
 }
 
-template<int M>
+template<int M, bool Profile=false>
 static auto expert_kernel(bool flat, bool hot) {
     if constexpr (M==1) {
-        if (hot) return flat ? expert_kernel<M, true, false>() : expert_kernel<M, false, false>();
+        if (hot) return flat ? expert_kernel<M, true, false, Profile>() : expert_kernel<M, false, false, Profile>();
     }
-    return flat ? expert_kernel<M, true>() : expert_kernel<M, false>();
+    return flat ? expert_kernel<M, true,true,Profile>() : expert_kernel<M, false,true,Profile>();
 }
 
 // Observe each logical route before select_misses marks CPU-only positions.
@@ -171,8 +171,12 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
                     int width, int k, const int4* host, bool down) {
         // W2 is one unit. Only untouched W13 banks guarantee adjacent units.
         const bool flat = direct || down;
-        auto kernel = block_size == 48 ? expert_kernel<3>(flat, !dma && slots == experts)
-                    : block_size == 32 ? expert_kernel<2>(flat, !dma && slots == experts) : expert_kernel<1>(flat, !dma && slots == experts);
+        const bool hot = !dma && slots == experts;
+        auto kernel = block_size == 48 ? expert_kernel<3>(flat,hot)
+                    : block_size == 32 ? expert_kernel<2>(flat,hot) : expert_kernel<1>(flat,hot);
+        if (observer && observer->trace)
+            kernel = block_size == 48 ? expert_kernel<3,true>(flat,hot)
+                   : block_size == 32 ? expert_kernel<2,true>(flat,hot) : expert_kernel<1,true>(flat,hot);
         // Each slot contains two W13 unit IDs followed by one W2 unit ID.
         auto units = addresses.const_data_ptr<int>() + (down ? 2 : 0);
         auto trace = observer && observer->trace ? observer->trace + (down ? 144*4 : 0) : nullptr;
@@ -217,7 +221,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         768, 0.f, 1.f, 0.f);
     cuda_check(cudaGetLastError());
     gemm(act, s2, routed, 2048, 768, host2, true);
-    if (dma) ticket.submit(host13,host2,bank,num_units,desc_ready,observer->host_trace);
+    if (dma) ticket.submit(cpu13.const_data_ptr(),cpu2.const_data_ptr(),bank,num_units,desc_ready,observer->host_trace);
     if (split) split->finish(weights.const_data_ptr<float>(), list, dma);
     vllm::moe::moe_sum_vec_kernel<Half, int, 8, false><<<m, 256, 0, stream>>>(
         static_cast<Half*>(y.mutable_data_ptr()), static_cast<const Half*>(routed.const_data_ptr()),
