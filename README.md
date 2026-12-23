@@ -49,3 +49,18 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 ## 单 token GQA
 
 批内每条请求只有一个查询位置时，FA2 将共享同一个 KV 头的 8 个查询头放在同一个线程块内。输入和输出按原步长寻址，无需转置拷贝。每组使用该请求实际的 KV 长度，包含刚写入的位置。多 token 及混合长度批次继续使用原有的因果掩码。
+
+## V4 实验 03 · GPU 按专家直接读穿
+
+构建方式与上文一致。此分支为 `torch.ops.vmini.moe` 追加可选参数 `readthrough`，调用方可传连续且 16 字节对齐的 CUDA bool[128]。原接口不传该参数时仍按原策略显式回填。仅单层算子选路，LLM 默认生成路径不变。
+
+```python
+mask = torch.zeros(128, dtype=torch.bool, device=x.device)
+mask[127] = True
+y = torch.ops.vmini.moe(x, logits, *layer.w13, *layer.w2, *pool.layer(i),
+                        readthrough=mask)
+```
+
+命中始终读取原槽。掩码标出的缺失专家排到普通回填工作之后，其 W13 和 W2 直接读取原有锁页主存行，不分配新槽，不写回。scale 始终在 GPU。其余缺失仍使用原有空槽优先和层内 LRU。按原始 top-k 位置归约。只读穿的专家有多个 M tile 时，各 tile 会重复访问主存。临时张量、锁页主权重和池的生存期必须覆盖该流上算子完成，原池只支持同一 CUDA 流。
+
+单层验收不加载整个模型。先单独运行 `python check_miss.py --baseline /path/to/original/vmini/ops.so --out original.json`，再运行 `python check_miss.py --compare original.json --out result.json`。两次使用相同的 MODEL 环境变量。可对两条指令同时添加 `--capture <verify18/capture/runs/new/capture>`。后缀 -96、-124 表示将捕获布局截断为前 96、124 槽的定向实验。

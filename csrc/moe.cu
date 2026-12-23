@@ -8,7 +8,7 @@
 #include "sum.cuh"
 #include "silu.cuh"
 
-// Each missing expert is read once per matrix, even for a long prefill.
+// This prefill kernel only copies experts assigned to explicit refill.
 __global__ void fill_slots(const int4* host, int4* cache, const Plan* plan, int first, int last,
                            int stride, const int* units, int num_units) {
     // Hits precede all misses in the plan. Bound the grid even when the
@@ -49,7 +49,8 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
                             const TorchTensor& cpu13, const TorchTensor& s13,
                             const TorchTensor& cpu2, const TorchTensor& s2,
                             const TorchTensor& addresses, const TorchTensor& state,
-                            const TorchTensor& arena, bool direct) {
+                            const TorchTensor& arena, bool direct,
+                            const std::optional<TorchTensor>& readthrough) {
     const int m = x.size(0), n = m * 8;
     STD_TORCH_CHECK(m > 0 && m <= 16384, "Invalid MoE row count");
     check(x, x, ScalarType::Half, {m, 2048});
@@ -62,6 +63,8 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     check(arena, x, ScalarType::Int, {arena.size(0), 196608});
     check(s13, x, ScalarType::Half, {128, 16, 1536});
     check(s2, x, ScalarType::Half, {128, 6, 2048});
+    if (readthrough) check(*readthrough, x, ScalarType::Bool, {experts});
+    const bool* mask = readthrough ? readthrough->const_data_ptr<bool>() : nullptr;
     DeviceGuard guard(x.get_device_index());
     auto stream = get_current_cuda_stream();
     auto host13 = direct ? nullptr : mapped(cpu13, 128, 3072);
@@ -105,7 +108,7 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
                 cuda_check(cudaGetLastError());
             }
             kernel<<<144, 128, smem, stream>>>(
-                static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units,
+                static_cast<const int4*>(a.const_data_ptr()), bank, units, num_units, host,
                 static_cast<int4*>(y.mutable_data_ptr()), nullptr, nullptr, nullptr,
                 static_cast<const int4*>(s.const_data_ptr()), nullptr, nullptr,
                 rows, owners, plan->begin + first / slots, weights.const_data_ptr<float>(), down ? 1 : 8, down,
@@ -118,7 +121,7 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
     auto routed = make(n, 2048, ScalarType::Half);
     auto y = make(m, 2048, ScalarType::Half);
     cuda_check(align_rows(stream, ids.const_data_ptr<int>(), n, rows, owners, plan,
-                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size));
+                          reinterpret_cast<int*>(plan + 1), slots, state.mutable_data_ptr<int>(), pitch, direct, block_size, mask));
     gemm(x, s13, gate_up, 1536, 2048, host13, false);
     using Half = c10::Half;
     using Pair = vllm::PackedTypeConverter<Half>::Type;
@@ -137,7 +140,7 @@ TorchTensor experts_forward(const TorchTensor& x, const TorchTensor& logits,
 
 STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
     m.def("moe(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
-          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct=False) -> Tensor");
+          "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct=False, Tensor? readthrough=None) -> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
