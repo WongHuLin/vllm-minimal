@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .cpu_experts import cpu_team, workers
 from .pool import Pool
 from .weights import check_config, load
 
@@ -39,7 +40,7 @@ def project(x, weight):
 
 class LLM:
     @torch.inference_mode()
-    def __init__(self, path, gpu_expert_slots=128, *, kv_base_pages=0):
+    def __init__(self, path, gpu_expert_slots=128, *, kv_base_pages=0, min_avg_slots=None, cpu_first="auto"):
         if type(gpu_expert_slots) is not int or not 1 <= gpu_expert_slots <= 128:
             raise ValueError("gpu_expert_slots must be an integer in [1, 128]")
         path = Path(path)
@@ -48,8 +49,10 @@ class LLM:
         if torch.cuda.get_device_capability() != (8, 6):
             raise ValueError("This build requires SM86")
         torch.ops.load_library(str(Path(__file__).with_name("ops.so")))
-        self.pool = Pool(gpu_expert_slots, kv_base_pages)
-        self.embedding, self.layers, self.norm, self.head = load(path, self.pool)
+        self.cpu_team = cpu_team(torch.cuda.current_device(), cpu_first)
+        self.pool = Pool(gpu_expert_slots, kv_base_pages, min_avg_slots)
+        self.embedding, self.layers, self.norm, self.head = load(path, self.pool, self.cpu_team is not None)
+        self._counts = torch.zeros(13, device=self.embedding.device, dtype=torch.int32)
         self.device = self.embedding.device
         self.eps = cfg["rms_norm_eps"]
         self.context = cfg["max_position_embeddings"]
@@ -60,7 +63,18 @@ class LLM:
         phase = torch.outer(torch.arange(self.context, device=self.device, dtype=torch.float32), inv)
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).half()
 
-    def _step(self, chunks, offsets, lengths):
+    @property
+    def moe_stats(self):
+        """Read the last generation's counters. No host readback during decoding."""
+        routes, experts, eligible, split, bypass, misses, active, single, multi, repeated, repeated_rows, peak, dynamic = self._counts.tolist()
+        return dict(activations=active, misses=misses, hits=active-misses,
+                    dma_refills=misses-experts-bypass, read_only=bypass,
+                    read_only_single_tile=single, read_only_multi_tile=multi,
+                    cpu_experts=experts, cpu_routes=routes, cpu_peak_routes=peak,
+                    cpu_multi_experts=repeated, cpu_multi_routes=repeated_rows,
+                    cpu_eligible_calls=eligible, cpu_split_calls=split, dynamic_calls=dynamic)
+
+    def _step(self, chunks, offsets, lengths, use_cpu=False):
         pages = self.pool.reserve(lengths)
         sizes = list(map(len, chunks))
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
@@ -86,9 +100,9 @@ class LLM:
             attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.tracked_moe(x, project(x, layer.gate), *layer.w13, *layer.w2,
-                                *self.pool.layer(i), starts, selection.heat[i],
-                                selection.last[i], selection.step)
+            x = ops.hybrid_moe(x, project(x, layer.gate), *layer.w13, *layer.w2,
+                               *self.pool.layer(i), starts, selection.heat, selection.last,
+                               selection.step, i, layer.packed if use_cpu else None, self._counts)
         selection.step += 1
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
         return project(x.index_select(0, starts[1:] - 1), self.head)
@@ -103,6 +117,11 @@ class LLM:
         capacity = max(map(len, prompts)) + max_tokens - 1
         if capacity > self.context or sum(map(len, prompts)) > 16384:
             raise ValueError("Context or prefill batch too long")
+        with torch.cuda.device(self.device), workers(self.device, self.cpu_team):
+            return self._generate(prompts, max_tokens)
+
+    def _generate(self, prompts, max_tokens):
+        self._counts.zero_()
         active = list(range(len(prompts)))
         result = [[] for _ in prompts]
         offsets = [0] * len(prompts)
@@ -111,7 +130,7 @@ class LLM:
         try:
             for step in range(max_tokens):
                 lengths = [off + len(row) for off, row in zip(offsets, chunks)]
-                tokens = self._step(chunks, offsets, lengths).argmax(-1).tolist()
+                tokens = self._step(chunks, offsets, lengths, self.cpu_team is not None).argmax(-1).tolist()
                 for i, token in zip(active, tokens):
                     result[i].append(token)
                 if step + 1 == max_tokens:

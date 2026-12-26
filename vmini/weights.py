@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 from safetensors import safe_open
 
+from .cpu_experts import pack_experts
+
 
 def check_config(cfg):
     model = dict(model_type="qwen3_moe", hidden_size=2048, num_hidden_layers=48,
@@ -34,6 +36,7 @@ class Layer:
     gate: torch.Tensor
     w13: tuple
     w2: tuple
+    packed: torch.Tensor | None
 
 
 def pack(get, *names):
@@ -56,7 +59,7 @@ def pack(get, *names):
     return torch.ops.vmini.gptq_marlin_repack(w, w.size(0) * 8, w.size(1), 4, False), s
 
 
-def load(path, pool):
+def load(path, pool, use_cpu=False):
     with safe_open(path / "model.safetensors", framework="pt", device="cpu") as f:
         def fp16(key, *shape):
             t = f.get_tensor(key + ".weight")
@@ -84,6 +87,7 @@ def load(path, pool):
                 pack(f.get_tensor, attn + "o_proj"),
                 fp16(prefix + "post_attention_layernorm", 2048),
                 fp16(mlp + "gate", 128, 2048), bank("gate", "up"), bank("down"),
+                pack_experts(f.get_tensor, i) if use_cpu else None,
             )
 
         return (fp16("model.embed_tokens", 151936, 2048), [layer(i) for i in range(48)],

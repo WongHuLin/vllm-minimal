@@ -12,39 +12,39 @@
    int4* C = C0;
 --- moe.h
 +++ moe.h
-@@ -55,1 +55,1 @@
+@@ -55 +55 @@
 -          const bool is_zp_float   // is zero point of float16 type?
-+          const bool is_zp_float, const bool contiguous
-@@ -59,1 +59,2 @@
-     const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
-+    const int* unit_ids, int num_units,
-@@ -223,1 +224,1 @@
++          const bool is_zp_float, const bool contiguous, const bool may_read
+@@ -59 +59,3 @@
+-    const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
++    int4* __restrict__ B,
++    const int* unit_ids, int num_units, const int4* host_weights,
++    const unsigned* flags, unsigned epoch,
+@@ -223 +225 @@
 -          const bool is_zp_float   // is zero point of float16 type?
-+          const bool is_zp_float, const bool contiguous
-@@ -227,1 +228,2 @@
-     const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
-+    const int* unit_ids, int num_units,
-@@ -278,1 +280,5 @@
++          const bool is_zp_float, const bool contiguous, const bool may_read
+@@ -227 +229,3 @@
+-    const int4* __restrict__ B,  // 4bit quantized weight matrix of shape kxn
++    int4* __restrict__ B,
++    const int* unit_ids, int num_units, const int4* host_weights,
++    const unsigned* flags, unsigned epoch,
+@@ -278 +282,5 @@
 -  int num_tokens_past_padded = num_tokens_past_padded_ptr[0];
 +  int begin = num_tokens_past_padded_ptr[0];
 +  int num_tokens_past_padded = num_tokens_past_padded_ptr[1] - begin;
 +  if (!num_tokens_past_padded) return;
 +  sorted_token_ids_ptr += begin;
 +  expert_ids_ptr += begin / (16 * thread_m_blocks);
-@@ -359,32 +365,14 @@
-   int k_tiles = prob_k / 16 / thread_k_blocks;
-   int n_tiles = prob_n / 16 / thread_n_blocks;
--
-+
+@@ -361,0 +370 @@
 +  // A CTA finishes the whole K reduction for every tile it owns.
-   int global_mn_tiles = parallel * n_tiles;
+@@ -363,2 +372,4 @@
 -  int part2_mn_tiles = global_mn_tiles;
 -  int part1_mn_iters = 0;
 +  int part2_mn_tiles = 0;
 +  int part1_mn_iters = div_ceil(
 +      max(global_mn_tiles - static_cast<int>(blockIdx.x), 0),
 +      static_cast<int>(gridDim.x));
-   bool in_part2 = false;
+@@ -366,22 +377 @@
 -
 -  // we use DP + two-tile SK here
 -  // part1: DP
@@ -68,21 +68,24 @@
 -    }
 -  }
 +  int iters = 0;
--
-+
-   int slice_row = 0;
-   int slice_col_par = blockIdx.x;
-@@ -403,1 +391,3 @@
-   int64_t B_expert_off = 0;
+@@ -403,0 +394,4 @@
 +  constexpr int unit_size = 49152;  // 768 KiB in int4 vectors
-+  const int4 *first_unit = B, *second_unit = B;
-@@ -514,1 +504,2 @@
++  int4 *first_unit = B, *second_unit = B;
++  const int4* cold_row = nullptr;
++  bool read_only = false;
+@@ -514 +508,2 @@
 -    expert_id = expert_ids_ptr[block_id];
 +    int owner = expert_ids_ptr[block_id];
 +    expert_id = owner & 127;  // Scales stay in logical expert order.
-@@ -520,1 +511,8 @@
+@@ -520 +515,14 @@
 -    B_expert_off = expert_id * prob_n * prob_k / (pack_factor * 4);
-+    int slot = owner >> 7;
++    read_only = (owner & ready::host_bit) != 0;
++    if (may_read && (owner & ready::dma_bit)) {
++      read_only = ready::wait(flags+expert_id,epoch);
++    }
++    cold_row = may_read && read_only
++        ? host_weights + int64_t(expert_id) * prob_n * prob_k / 32 : nullptr;
++    int slot = (owner >> 7) & 127;
 +    int lo = unit_ids[3 * slot];
 +    int hi = unit_ids[3 * slot + (prob_k == 2048)];
 +    assert(static_cast<unsigned>(lo) < num_units);
@@ -90,9 +93,11 @@
 +    assert(!contiguous || prob_k != 2048 || hi == lo + 1);
 +    first_unit = B + int64_t(lo) * unit_size;
 +    second_unit = B + int64_t(hi) * unit_size;
-@@ -903,1 +901,4 @@
+@@ -903 +911,6 @@
 -        cp_async4(&sh_b_stage[threads * i + threadIdx.x], &B[b_gl_idx]);
-+        const int4* src = !contiguous && b_gl_idx >= unit_size
++        int4* src = !contiguous && b_gl_idx >= unit_size
 +                               ? second_unit + (b_gl_idx - unit_size)
 +                               : first_unit + b_gl_idx;
-+        cp_async4(&sh_b_stage[threads * i + threadIdx.x], src);
++        int4* dst = &sh_b_stage[threads * i + threadIdx.x];
++        if (cold_row) *dst = cold_row[b_gl_idx];
++        else cp_async4(dst, src);

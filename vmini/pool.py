@@ -17,17 +17,20 @@ def _indices(layers, positions, device):
 
 
 class Pool:
-    def __init__(self, slots, base_pages):
+    def __init__(self, slots, base_pages, min_avg_slots=None):
         if type(base_pages) is not int or base_pages < 0:
             raise ValueError("kv_base_pages must be a nonnegative integer")
-        if slots == 1 and not base_pages:
-            raise ValueError("Pool needs space for one expert per layer and one KV page")
+        if min_avg_slots is None:
+            min_avg_slots = 96 if slots == 128 else 1
+        if type(min_avg_slots) is not int or not 1 <= min_avg_slots <= slots:
+            raise ValueError("min_avg_slots must be between 1 and gpu_expert_slots")
+        if slots == min_avg_slots and not base_pages:
+            raise ValueError("Pool needs space for at least one KV page")
         self.stream = torch.cuda.current_stream()
         self.max_slots = slots
         self.slots = [slots] * LAYERS
         self.base_pages = base_pages
-        floor = 96 if slots == 128 else 1
-        self.capacity = base_pages + LAYERS * (slots - floor) * 3 // 2
+        self.capacity = base_pages + LAYERS * (slots - min_avg_slots) * 3 // 2
         n = LAYERS * slots * 3
         self.storage = torch.empty((n + 2 * base_pages, 2, HALF, 16, 4, 128),
                                    dtype=torch.float16, device="cuda")

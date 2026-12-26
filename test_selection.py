@@ -10,17 +10,9 @@ import torch
 from vmini.pool import Pool
 from vmini.selection import Selection
 
-parser = argparse.ArgumentParser()
-parser.add_argument('--ops', type=Path, default=Path(__file__).parent/'vmini/ops.so')
-parser.add_argument('--reference', type=Path, required=True)
-parser.add_argument('--save', action='store_true', help='write reference using the original V3 op')
-parser.add_argument('--original-quote', type=Path)
-args = parser.parse_args()
-torch.ops.load_library(str(args.ops.resolve()))
-torch.manual_seed(304)
 gpu = 'cuda'
 ops = torch.ops.vmini
-cases = [(1, 1), (4, 1), (16, 1), (32, 1), (5, 13), (32, 17), (32, 32)]
+cases = [(1, 1), (4, 1), (16, 1), (32, 1), (33, 1), (5, 13), (32, 17), (32, 32)]
 
 
 def bank(slots, h13, h2):
@@ -61,8 +53,9 @@ def compare_moe():
         partial = bank(96, w13, w2)
         # Poison non-resident storage; stale units must never be read.
         partial[2][torch.arange(384, device=gpu)%128 >= 96] = 0
+        counters = torch.zeros(13, dtype=torch.int32, device=gpu)
         def run(t):
-            return ops.tracked_moe(x, gate, *weights, *partial, starts, sel.heat[0], sel.last[0], t)
+            return ops.hybrid_moe(x, gate, *weights, *partial, starts, sel.heat, sel.last, t, 0, None, counters)
         expected = torch.zeros((batch,128), dtype=torch.float32)
         active = torch.zeros((m,128), dtype=torch.float32)
         active.scatter_(1, ids.cpu(), 1.)
@@ -89,6 +82,30 @@ def compare_moe():
                                median_us=median(times), differing=0)), flush=True)
     if args.save:
         torch.save(saved, args.reference)
+    if not args.save:
+        # Low-scoring repeats still bypass the cache, even at 16 rows.
+        starts = torch.arange(17, dtype=torch.int32, device=gpu)
+        gate = torch.zeros(16, 128, **kw)
+        gate[:, 120:] = 10
+        x = x[:16]
+        ref = ops.moe(x, gate, *weights, *full)
+        partial = bank(8, w13, w2)
+        ids = partial[1][0, :8]
+        sel.begin(16)
+        sel.heat[0, :, :8].fill_(4.)
+        counters.zero_()
+        def step(t):
+            y = ops.hybrid_moe(x, gate, *weights, *partial, starts, sel.heat, sel.last, t, 0, None, counters)
+            assert torch.equal(y.view(torch.int16), ref.view(torch.int16))
+        step(0)
+        assert ids.tolist() == list(range(8))
+        assert counters[4:8].tolist() == [8, 8, 8, 8]
+        sel.heat.zero_()
+        step(1)
+        assert ids.tolist() == list(range(120,128))
+        step(2)
+        assert counters[4:8].tolist() == [8, 16, 24, 8]
+        print("PASS EMA repeated read-through, DMA replacement and reuse")
     return checked
 
 
@@ -124,7 +141,8 @@ def compare_donors():
 
 
 def check_pool():
-    p=Pool(8,1)
+    p=Pool(8,1,min_avg_slots=4)
+    assert p.capacity == 1+4*72
     p.begin(4)
     p.reserve([16]*4)
     p.selection.heat[0].fill_(1)
@@ -142,9 +160,18 @@ def check_pool():
     assert p.borrowed==0 and not p.history and p.slots==[8]*48 and p.selection.heat.numel()==0
 
 
-with torch.inference_mode():
-    count=compare_moe()
-    if not args.save:
-        if args.original_quote: compare_donors()
-        check_pool()
-        print('PASS FP16 elements',count)
+if __name__ == "__main__":
+    torch.manual_seed(304)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--ops', type=Path, default=Path(__file__).parent/'vmini/ops.so')
+    parser.add_argument('--reference', type=Path, required=True)
+    parser.add_argument('--save', action='store_true', help='write reference using the original V3 op')
+    parser.add_argument('--original-quote', type=Path)
+    args = parser.parse_args()
+    torch.ops.load_library(str(args.ops.resolve()))
+    with torch.inference_mode():
+        count=compare_moe()
+        if not args.save:
+            if args.original_quote: compare_donors()
+            check_pool()
+            print('PASS FP16 elements',count)

@@ -41,7 +41,7 @@ __global__ void count_tiles(const int* ids, int n, int capacity, int* sorted,
 // One entry per logical expert, with wave boundaries in padded row units.
 struct Plan {
     int begin[experts + 1], owner[experts], load[experts];
-    int hits, active;
+    int hits, active, cpu_groups;
 };
 
 __device__ int rank_key(const int* keys, int i, int count) {
@@ -50,6 +50,8 @@ __device__ int rank_key(const int* keys, int i, int count) {
         rank += keys[j] < keys[i] || (keys[j] == keys[i] && j < i);
     return rank;
 }
+
+#include "ema.cuh"
 
 // Order hits by logical slot, then misses by ID. List slots in the same
 // hit order followed by inactive slots (oldest first). Reuse this list
@@ -94,7 +96,7 @@ __device__ int plan_slots(int size, int slots, int* state, Plan* plan,
 
 // Counts become absolute starting positions for each (tile, expert).
 __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int* state,
-                             int pitch, bool direct, int block_size) {
+                             int pitch, bool direct, int block_size, bool split, int* counters, ready::Route route, Scores policy) {
     using Scan = cub::BlockScan<int, experts>;
     __shared__ typename Scan::TempStorage scratch;
     int total = 0;
@@ -113,7 +115,8 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
         state[pitch + e] = size ? 0 : min(state[pitch + e] + 1, 1000000000);
         plan->owner[e] = e * (experts + 1);
     } else {
-        rank = plan_slots(size, slots, state, plan, pitch);
+        rank = policy.ema ? plan_ema(total,slots,state,plan,pitch,block_size,policy.sum(e),policy)
+                          : plan_slots(size, slots, state, plan, pitch);
     }
     __shared__ int offsets[experts];
     offsets[rank] = size;
@@ -121,8 +124,20 @@ __global__ void prefix_tiles(int* counts, int tiles, Plan* plan, int slots, int*
     int base, end;
     Scan(scratch).ExclusiveSum(offsets[e], base, end);
     __syncthreads();
+    int logical=__syncthreads_count(total>0);
+    int via_host=__syncthreads_count(!direct && size && (plan->owner[e] & ready::host_bit));
+    if (!e && counters) {
+        counters[6]+=logical+(split ? plan->cpu_groups:0);
+        counters[4]+=via_host;
+        counters[5]+=(direct ? 0 : plan->active-plan->hits) + via_host + (split ? plan->cpu_groups:0);
+    }
+    if (route.packet) {
+        plan->owner[e]=route.publish(rank,plan->owner[e],plan->hits,plan->active);
+    }
     offsets[e] = base;
-    if (e % slots == 0) plan->begin[e / slots] = base;
+    if (route.packet) {
+        if (!e) {plan->begin[0]=0;plan->begin[1]=end;}
+    } else if (e % slots == 0) plan->begin[e / slots] = base;
     if (!e) plan->begin[(experts + slots - 1) / slots] = end;
     __syncthreads();
     base = offsets[rank];
@@ -135,6 +150,7 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
     int pos = blockIdx.x * tile + threadIdx.x;
     if (pos >= n) return;
     int expert = ids[pos];
+    if (expert == experts) return; // CPU job, joined at pos after W2.
     int dest = counts[blockIdx.x * experts + expert] + ranks[pos];
     sorted[dest] = pos;
     if (dest % block_size == 0)
@@ -143,12 +159,12 @@ __global__ void scatter_rows(const int* ids, int n, const int* ranks, const int*
 
 cudaError_t align_rows(cudaStream_t stream, const int* ids, int n, int* sorted, int* owners,
                        Plan* plan, int* work, int slots, int* state,
-                       int pitch, bool direct, int block_size) {
+                       int pitch, bool direct, int block_size, bool split, int* counters, ready::Route route, Scores policy) {
     int tiles = (n + tile - 1) / tile;
     int* counts = work + n;
     count_tiles<<<tiles, tile, 0, stream>>>(ids, n, n + experts * (block_size - 1),
                                             sorted, work, counts);
-    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size);
+    prefix_tiles<<<1, experts, 0, stream>>>(counts, tiles, plan, slots, state, pitch, direct, block_size, split, counters, route, policy);
     scatter_rows<<<tiles, tile, 0, stream>>>(ids, n, work, counts, sorted, owners, plan, block_size);
     return cudaGetLastError();
 }
