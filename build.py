@@ -25,6 +25,10 @@ def build(vllm, fa2, cutlass, out):
     digest = sha256(b"".join((fa2 / h).read_bytes() for h in fa_headers.split()))
     if digest.hexdigest() != "c1e457ffd4c33031ed1bdd31c73a78fa438504ce885bbf7ce470934d223f53d2":
         raise SystemExit("Expected the pinned vLLM FA2 headers")
+    # Specialize the verified FA2 source only in the private build tree.
+    for name in ("flash_fwd_kernel.h", "mask.h"):
+        (out / name).write_bytes((fa2 / name).read_bytes())
+    subprocess.run(["patch", "-p0", "-i", CSRC / "gqa.patch"], cwd=out, check=True)
     src = vllm / "csrc"
     dense = src / "quantization/marlin"
     moe = src / "moe/marlin_moe_wna16"

@@ -4,6 +4,7 @@ from itertools import pairwise
 from math import isfinite
 from time import perf_counter, sleep
 
+from . import speculative
 from .scheduler import PAGE, Scheduler
 
 
@@ -14,7 +15,7 @@ def _release(pool, ids, dead):
         ids[:] = [ids[j] for j in keep]
 
 
-def run(model, prompts, arrivals, max_tokens, limit, policy):
+def run(model, prompts, arrivals, max_tokens, limit, policy, draft=None):
     pool = model.pool
     times = [0.] * len(prompts) if arrivals is None else list(arrivals)
     if len(times) != len(prompts) or any(not isfinite(t) or t < 0 for t in times):
@@ -34,6 +35,9 @@ def run(model, prompts, arrivals, max_tokens, limit, policy):
     sizes = list(map(len, tokens))
     live, ids = Scheduler(), []
     stats = {"preemptions": 0, "recomputed_tokens": 0}
+    limits = [limit if max_tokens is None else min(n + max_tokens, limit) for n in sizes]
+    if draft is not None:
+        stats.update(proposed=0, accepted=0, verify_steps=0, decode_requests=0)
     model._counts.zero_()
     pool.begin(0)
     try:
@@ -45,8 +49,7 @@ def run(model, prompts, arrivals, max_tokens, limit, policy):
                     sleep(delay)
             now = perf_counter()
             while next_id < len(tokens) and times[next_id] <= now - start:
-                n = sizes[next_id]
-                live.add(next_id, n, limit if max_tokens is None else min(n + max_tokens, limit))
+                live.add(next_id, sizes[next_id], limits[next_id])
                 next_id += 1
             if not live.running and not live.waiting:
                 continue
@@ -67,10 +70,27 @@ def run(model, prompts, arrivals, max_tokens, limit, policy):
             order = None if tuple(ids) == step.ids else [ids.index(i) for i in step.ids]
             offsets = [end - n for end, n in zip(step.contexts, step.lengths)]
             chunks = [tokens[i][a:b] for i, a, b in zip(step.ids, offsets, step.contexts)]
-            logits = model._step(chunks, offsets, step.contexts, model.cpu_team is not None, order)
+            contexts = step.contexts
+            options = {}
+            verify = False
+            if draft is not None:
+                draft.discard(step.victims)
+                features = []
+                options["features"] = features
+                if step.decode:
+                    stats["decode_requests"] += step.batch
+                    caps = speculative.limits(step, limits)
+                    if any(caps):
+                        drafts = draft.propose(step, tokens, caps)
+                        if tuple(map(len, drafts)) != caps:
+                            raise RuntimeError("Draft length outside page allowance")
+                        chunks = [row + guess for row, guess in zip(chunks, drafts, strict=True)]
+                        contexts = tuple(x + k for x, k in zip(contexts, caps, strict=True))
+                        verify = options["wide"] = True
+            logits = model._step(chunks, offsets, contexts, model.cpu_team is not None, order, **options)
             if policy is not None:
                 tick = perf_counter()
-                policy.stage(pool, ids, step.decode)
+                policy.stage(pool, ids, step.decode and not verify)
                 begin += perf_counter() - tick
             sampled = logits.argmax(-1).tolist()
             if policy is not None:
@@ -78,13 +98,29 @@ def run(model, prompts, arrivals, max_tokens, limit, policy):
                 policy.join()
                 begin += perf_counter() - tick
 
-            ended = set(step.finished)
-            for i, token, emit in zip(step.ids, sampled, step.sample, strict=True):
-                if emit:
-                    tokens[i].append(token)
-                    if token in model.stop:
-                        ended.add(i)
-            live.finish(ended)
+            if verify:
+                outputs = speculative.verified(drafts, sampled, model.stop)
+                ended = speculative.advance(live, step, outputs, model.stop)
+                emitted = tuple(map(len, outputs))
+                for rid, row in zip(step.ids, outputs, strict=True):
+                    tokens[rid].extend(row)
+                extra = sum(emitted) - step.batch
+                stats["verify_steps"] += 1
+                stats["proposed"] += sum(caps)
+                stats["accepted"] += extra
+                if policy is not None:
+                    policy.outputs += extra  # observe() counts the base step.
+            else:
+                ended = set(step.finished)
+                emitted = step.sample
+                for i, token, emit in zip(step.ids, sampled, step.sample, strict=True):
+                    if emit:
+                        tokens[i].append(token)
+                        if token in model.stop:
+                            ended.add(i)
+                live.finish(ended)
+            if draft is not None:
+                draft.record(step, offsets, chunks, features, emitted, ended)
             _release(pool, ids, ended)
             if policy is not None:
                 gains = model._feedback()

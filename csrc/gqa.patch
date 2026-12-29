@@ -1,0 +1,42 @@
+--- mask.h
++++ mask.h
+@@ -111 +111 @@
+-template <bool Is_causal, bool Is_local, bool Has_alibi>
++template <bool Is_causal, bool Is_local, bool Has_alibi, int Group = 1>
+@@ -173 +173 @@
+-                        const int col_idx_limit_right = std::min(max_seqlen_k, row_idx + 1 + max_seqlen_k - max_seqlen_q + window_size_right);
++                        const int col_idx_limit_right = std::min(max_seqlen_k, row_idx / Group + 1 + max_seqlen_k - max_seqlen_q + window_size_right);
+--- flash_fwd_kernel.h
++++ flash_fwd_kernel.h
+@@ -505 +505 @@
+-template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, typename Params>
++template<typename Kernel_traits, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Split, bool Append_KV, int Group = 1, typename Params>
+@@ -626 +626,10 @@
+-    Tensor tQgQ = gmem_thr_copy_Q.partition_S(gQ);
++    // A single tile covers up to 8 tokens. Map row r to Q[token=r/8, head=bidh*8+r%8].
++    auto grouped = [](auto tile) {
++        if constexpr (Group == 1) return tile;
++        else {
++            static_assert(Group == 8 && kBlockM == 64 && kHeadDim == 128 && !Split && !Append_KV);
++            return make_tensor(tile.data(), Shape<Shape<_8, _8>, _128>{}, Stride<Stride<_128, Int<4096>>, _1>{});
++        }
++    };
++    const int q_rows = Group * binfo.actual_seqlen_q - m_block * kBlockM;
++    Tensor tQgQ = gmem_thr_copy_Q.partition_S(grouped(gQ));
+@@ -817,2 +826 @@
+-        FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_Q, tQgQ, tQsQ, tQcQ, tQpQ,
+-                                                     binfo.actual_seqlen_q - m_block * kBlockM);
++        FLASH_NAMESPACE::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_Q, tQgQ, tQsQ, tQcQ, tQpQ, q_rows);
+@@ -872 +880 @@
+-    FLASH_NAMESPACE::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
++    FLASH_NAMESPACE::Mask<Is_causal, Is_local, Has_alibi, Group> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
+@@ -1059 +1067 @@
+-    Tensor tOgOaccum = gmem_thr_copy_Oaccum.partition_D(gOaccum);
++    Tensor tOgOaccum = gmem_thr_copy_Oaccum.partition_D(grouped(gOaccum));
+@@ -1072 +1080,2 @@
+-    if (get<1>(taccOcO_row(0)) == 0) {
++    // The verification op only returns O. Skip the unused, ungrouped LSE store.
++    if (Group == 1 && get<1>(taccOcO_row(0)) == 0) {
+@@ -1091 +1100 @@
+-        gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
++        gmem_tiled_copy_Oaccum, tOrOaccum, tOgOaccum, tOcO, tOpO, q_rows

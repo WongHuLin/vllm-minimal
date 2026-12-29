@@ -1,6 +1,6 @@
-# vLLM Minimal · V6 访问触发的专家回填
+# vLLM Minimal · V7 页内 EAGLE-3 与多查询 GQA
 
-单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。支持固定批次贪心生成和按给定时间到达的在线 FIFO 请求。默认按 KV 缺口借最少的槽，保留可选的计算感知策略。有可用空槽时，CPU 正在计算的专家可以异步回填到 GPU，供下次访问使用。
+单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。支持固定批次贪心生成和按给定时间到达的在线 FIFO 请求。默认按 KV 缺口借最少的槽，保留可选的计算感知策略。有可用空槽时，CPU 正在计算的专家可以异步回填到 GPU，供下次访问使用。V7 在本次已分配的 KV 页内验证最多 4 个草稿，同一请求的查询共享 KV 读取，宽验证批也可使用 CPU 专家。
 
 ## 版本
 
@@ -12,7 +12,8 @@
 | [V3](https://github.com/WongHuLin/vllm-minimal/tree/codex/V3-kv-expert-eviction) | 按存活请求的专家热度跨层选槽，各层驻留量可以不同 |
 | [V4](https://github.com/WongHuLin/vllm-minimal/tree/codex/V4-hybrid-expert-cache) | CPU/GPU 异构执行，按专家组分流、校准耗时，支持 GPU 读穿和按需 DMA |
 | [V5](https://github.com/WongHuLin/vllm-minimal/tree/codex/V5-compute-aware-offload) | 根据异构计算代价和 KV 需求决定借槽量，增加在线 FIFO 和计算感知准入 |
-| V6（本分支） | KV 归还后，利用 CPU 计算窗口将访问到的专家异步填入 GPU 空槽 |
+| [V6](https://github.com/WongHuLin/vllm-minimal/tree/codex/V6-access-triggered-refill) | KV 归还后，利用 CPU 计算窗口将访问到的专家异步填入 GPU 空槽 |
+| V7（本分支） | EAGLE-3 页内投机解码与多查询 GQA，复用 V4 的宽批分流 |
 
 ## 构建
 
@@ -69,11 +70,40 @@ print(outputs, model.online_stats)
 
 `online_stats` 统计抢占次数及重算 token。计算感知模式另记录必借、双分支比较和暂缓次数。不同的实测耗时可能改变准入决策。
 
+## 页内投机解码
+
+传入 [EAGLE-3 检查点](https://huggingface.co/RedHatAI/Qwen3-30B-A3B-speculator.eagle3/tree/6afc5aa2477b923467fb9a8d906782b984a9a6ba)的目录或文件，仅在 `generate_online` 启用。离线整批省略 `arrivals`。不传 `eagle3` 仍走 V6，固定批次接口 `generate` 保持原样。
+
+```python
+import os
+from vmini import LLM
+
+model = LLM(os.environ["MODEL"], kv_base_pages=1974, eagle3=os.environ["EAGLE"])
+outputs = model.generate_online([[785, 6722, 315, 9625, 374]], max_tokens=128)
+stats = model.online_stats
+if stats["proposed"]:
+    print(stats["accepted"] / stats["proposed"])
+```
+
+[草稿模型](vmini/eagle.py)校验权重和共享词嵌入，采集目标模型第 2、24、45 层的输入残差（从 0 起）。每条请求最多保留 512 个位置的草稿 KV。草稿权重、环形缓冲和工作区额外占用整卡显存，均在 MoE–KV 共享池之外。
+
+[验证](vmini/speculative.py)只在纯解码步进行。FIFO 先为真实输入分配 KV。若写入后上下文长度为 C，可验证的草稿数为 4、`(-C) % 16`、剩余生成额度减一和剩余批行数中的最小值。C 为 14 时最多验证 2 个，C 为 16 时只做普通解码。草稿不申请新页，不触发额外借槽。预填、重算和混合步只记录已提交的特征。
+
+逐请求提交与目标贪心结果相符的最长前缀，遇到不符时改用目标 token，全部相符时再发一个目标 token，遇到 EOS 立即停止。被拒绝的位置留在有效长度之外，下次写入覆盖。结束或抢占时释放该请求的草稿状态，恢复时重建。实际计算过的路由都参与缓存与热度更新。
+
+`online_stats` 中 `proposed` 只计实际验证的草稿，`accepted` 计超过每请求每步一个常规输出的新增 token，匹配 EOS 不额外记一次。`verify_steps` 计含草稿的批步，`decode_requests` 计所有纯解码步处理的请求总数，包含页满时的单步解码。
+
+### 目标模型验证
+
+最多 32 个请求、每请求 1–5 行，整批最多 160 行和 1,280 条路由。目标前向以 `wide=True` 调用 V4 的分流器，并在 V6 的回填作用域内合流。草稿模型和普通预填沿用原路径。
+
+[分组 Attention](csrc/attention.cu)把同一 KV 头的 8 个 Q 头与最多 8 个真实查询放入 64 行。第 r 行的真实位置为 `r // 8`。通过 [FA2 编译期补丁](csrc/gqa.patch)直接读写原布局，保留因果边界、K 分块与归约顺序。单查询仍用原 GQA。最大查询长度大于 8 或请求数大于 32 时回退到普通因果路径。
+
 ## KV 归还后的专家回填
 
 KV 归还先恢复空槽。已离场请求的热度会从后续排序中移除。V6 让真实访问触发搬运，保持现有借还顺序、GPU 按需回填和 CPU 分流结果。
 
-1. 纯解码的 [Top-8 路由](csrc/decode.cuh)按完整专家组分流，先保留驻留命中并分配 GPU 本步必需的回填。仅使用仍为空的同层物理槽。CPU 处理的专家按 EMA 降序分配剩余空槽，同分优先多 tile，再按 ID 排序。重复激活只搬一份权重。
+1. 单查询和多行解码的 [Top-8 路由](csrc/decode.cuh)按完整专家组分流，先保留驻留命中并分配 GPU 本步必需的回填。仅使用仍为空的同层物理槽。CPU 处理的专家按 EMA 降序分配剩余空槽，同分优先多 tile，再按 ID 排序。重复激活只搬一份权重。
 2. [独立 CUDA 流](csrc/stage.cuh)在 CPU 算子启动前异步提交 W13 和 W2，从锁页内存复制到已归还的三个 768 KiB 单元。W13 的两个单元可以不相邻。两个投影写完才发布专家 ID。当步沿用 CPU 结果，不重算或重复归约。
 3. 同一步内各层拥有独立单元。层循环结束或异常退出时，计算流等待所有已提交的回填，再读状态、归还或重借这些槽。独立调用单层算子时，在层末建立流依赖。无空槽或无 CPU 分流时不追加传输。后台和按需传输共享 PCIe 带宽，异步提交不保证全部时间被掩盖。
 
@@ -124,7 +154,7 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 
 ## 单 token GQA
 
-批内每条请求只有一个查询位置时，FA2 将共享同一个 KV 头的 8 个查询头放在同一个线程块内。输入和输出按原步长寻址，无需转置拷贝。每组使用该请求实际的 KV 长度，包含刚写入的位置。多 token 及混合长度批次继续使用原有的因果掩码。
+批内每条请求只有一个查询位置时，FA2 将共享同一个 KV 头的 8 个查询头放在同一个线程块内。输入和输出按原步长寻址，无需转置拷贝。每组使用该请求实际的 KV 长度，包含刚写入的位置。普通多 token 及混合长度批次使用原有因果掩码。投机验证采用上面的分组掩码。
 
 ## 验证
 
@@ -137,3 +167,7 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 `python -m unittest discover -s tests` 用 Python、NumPy 和 C++17 编译器检查调度、重算、并发估价以及决策翻转，无需 CUDA。`python test_online.py` 需要上面的模型和 CPU 环境，比较两种在线策略与固定批次全驻留基线，逐请求核对生成 token 和全词表 FP16 logits 摘要。
 
 `python test_refill.py` 只加载模型的第一层专家，构造指定路由检查 CPU 回填、GPU 需求优先、重复专家、非连续地址、同流复用、失败恢复及下一步命中。需要与 GPU 同 NUMA 的 32 个可用物理核和 AVX-512 FP16。
+
+设置 `EAGLE` 后运行 `python test_eagle.py`，用同一模型关闭和开启投机，按请求逐位置核对全词表 FP16 摘要，覆盖不同验证长度、抢占、分块预填、窗口复用和 EOS。
+
+运行 `python test_gqa.py` 检查验证批的非连续页、因果边界与回退。

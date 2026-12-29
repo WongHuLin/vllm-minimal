@@ -14,9 +14,15 @@ __global__ void paged_attention(__grid_constant__ const Params params) {
     flash::compute_attn_splitkv<Traits, Causal, false, false, false, true, false, false, false>(params);
 }
 
+// Up to eight tokens × eight Q heads share one KV head in a single M tile.
+__global__ void verification_attention(__grid_constant__ const Params params) {
+    flash::compute_attn_1rowblock_splitkv<Traits, true, false, false, false, true, false, false, false, 8>(
+        params, blockIdx.y, blockIdx.z, 0, 0, 1);
+}
+
 TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTensor& kv,
                       TorchTensor& slots, TorchTensor& starts, TorchTensor& lengths,
-                      TorchTensor& pages, int64_t max_q) {
+                      TorchTensor& pages, int64_t max_q, bool verify) {
     const int batch = lengths.size(0), rows = q.size(0), blocks = kv.size(0) * 48;
     const int stride = pages.size(1);
     STD_TORCH_CHECK(batch > 0 && batch <= rows && max_q > 0 && max_q <= rows &&
@@ -96,6 +102,13 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
         p.unpadded_lse = false;
         p.is_causal = false;
         paged_attention<false><<<dim3(1, batch, 4), Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
+    } else if (verify && max_q >= 2 && max_q <= 8 && batch <= 32 && rows <= batch * max_q) {
+        // Keep token offsets and strides. The grouped tile addresses Q and O
+        // directly. The causal mask advances once per token (row / 8).
+        p.h = 4;
+        p.h_h_k_ratio = 1;
+        p.q_head_stride = p.o_head_stride = 8 * 128;
+        verification_attention<<<dim3(1, batch, 4), Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
     } else {
         dim3 grid((max_q + 63) / 64, batch, 32);
         paged_attention<true><<<grid, Traits::kNThreads, Traits::kSmemSize, get_current_cuda_stream()>>>(p);
@@ -105,7 +118,7 @@ TorchTensor attention(TorchTensor& q, TorchTensor& k, TorchTensor& v, TorchTenso
 }
 
 STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
-    m.def("attention(Tensor q, Tensor k, Tensor v, Tensor! kv, Tensor slots, Tensor starts, Tensor lengths, Tensor pages, int max_q) -> Tensor");
+    m.def("attention(Tensor q, Tensor k, Tensor v, Tensor! kv, Tensor slots, Tensor starts, Tensor lengths, Tensor pages, int max_q, bool verify=False) -> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {

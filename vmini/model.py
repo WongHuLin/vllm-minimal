@@ -41,7 +41,8 @@ def project(x, weight):
 
 class LLM:
     @torch.inference_mode()
-    def __init__(self, path, gpu_expert_slots=128, *, kv_base_pages=0, min_avg_slots=None, cpu_first="auto"):
+    def __init__(self, path, gpu_expert_slots=128, *, kv_base_pages=0, min_avg_slots=None, cpu_first="auto",
+                 eagle3=None):
         if type(gpu_expert_slots) is not int or not 1 <= gpu_expert_slots <= 128:
             raise ValueError("gpu_expert_slots must be an integer in [1, 128]")
         path = Path(path)
@@ -65,12 +66,17 @@ class LLM:
         phase = torch.outer(torch.arange(self.context, device=self.device, dtype=torch.float32), inv)
         self.rope = torch.cat((phase.cos(), phase.sin()), dim=-1).half()
 
+        self.eagle3 = None
+        if eagle3 is not None:
+            from .eagle import Eagle3
+            self.eagle3 = Eagle3(eagle3, self.embedding, self.context)
+
     @property
     def moe_stats(self):
         """Read the last generation's counters. No host readback during decoding."""
         return read_counters(self._counts)
 
-    def _step(self, chunks, offsets, lengths, use_cpu=False, order=None, *, wide=False):
+    def _step(self, chunks, offsets, lengths, use_cpu=False, order=None, *, wide=False, features=None):
         selection = self.pool.selection
         if order is None:
             pages, heat = self.pool.reserve(lengths), selection.heat
@@ -102,13 +108,16 @@ class LLM:
         refill = use_cpu and (max_q == 1 or wide) and len(sizes) <= 32
         with refill_scope(self.pool.state) if refill else nullcontext():
             for i, layer in enumerate(self.layers):
+                if features is not None and i in (2, 24, 45):
+                    # Preserve the residual sum before the in-place input norm.
+                    features.append(x + residual)
                 if i:
                     ops.fused_add_rms_norm(x, residual, layer.input_norm, self.eps)
                 q, k, v = ops.linear(x, *layer.qkv).split((4096, 512, 512), dim=-1)
                 q = ops.rms_norm(q.view(-1, 32, 128), layer.q_norm, self.eps)
                 k = ops.rms_norm(k.view(-1, 4, 128), layer.k_norm, self.eps)
                 ops.rotary_embedding(pos, q, k, self.rope)
-                attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
+                attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q, wide)
                 x = ops.linear(attn.flatten(1), *layer.out)
                 ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
                 x = ops.hybrid_moe(x, project(x, layer.gate), *layer.w13, *layer.w2,
@@ -167,7 +176,7 @@ class LLM:
 
     @torch.inference_mode()
     def generate_online(self, prompts, arrivals=None, *, max_tokens=32, max_length=None, policy="physical"):
-        """Generate in FIFO order. Arrivals are offsets in seconds. Use 'compute' for V5-D."""
+        """Use the FIFO. Arrivals are offsets in seconds. Only this path uses EAGLE-3."""
         from .online import run
         if policy not in ("physical", "compute"):
             raise ValueError("policy must be 'physical' or 'compute'")
@@ -181,4 +190,8 @@ class LLM:
                 self._split_stats = torch.empty(3, dtype=torch.float32, device="cpu")
                 controller = closing(ComputePolicy(self.pool, self.cpu_team))
             with controller as active:
-                return run(self, prompts, arrivals, max_tokens, limit, active)
+                draft = None
+                if self.eagle3 is not None:
+                    from .eagle import Session
+                    draft = Session(self.eagle3)
+                return run(self, prompts, arrivals, max_tokens, limit, active, draft)
