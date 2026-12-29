@@ -37,6 +37,7 @@ class TestHybrid(unittest.TestCase):
             print(slots, model.cpu_team, stats, flush=True)
             self.assertEqual(stats["activations"], stats["misses"] + stats["hits"])
             self.assertEqual(stats["misses"], stats["dma_refills"] + stats["read_only"] + stats["cpu_experts"])
+            self.assertLessEqual(stats["cpu_refills"], stats["cpu_experts"])
             self.assertEqual(stats["read_only"], stats["read_only_single_tile"] + stats["read_only_multi_tile"])
             if slots == 128:
                 self.assertEqual(stats["misses"], 0)

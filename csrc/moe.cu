@@ -103,7 +103,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
 
     // Per-generation counters: CPU routes, CPU experts, attempted/split layers,
     // GPU bypass, unique misses, logical activations, single/multi-tile bypass,
-    // CPU repeated groups/routes, peak routes and dynamic decisions.
+    // CPU repeated groups/routes, peak routes, dynamic decisions and CPU-triggered hole fills.
     int *counters = nullptr;
     float* active_heat = nullptr;
     int active_batch = 0;
@@ -118,7 +118,7 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
         check(o.starts, x, ScalarType::Int, {batch+1});
         check(o.heat, x, ScalarType::Float, {48,batch,128});
         check(o.last, x, ScalarType::Int, {48,128});
-        check(o.counters, x, ScalarType::Int, {13});
+        check(o.counters, x, ScalarType::Int, {14});
         active_batch = batch;
         active_heat = o.heat.mutable_data_ptr<float>() + o.layer*batch*128;
         if (!decode) update_heat<<<batch,128,0,stream>>>(ids.const_data_ptr<int>(), o.starts.const_data_ptr<int>(), m,
@@ -131,6 +131,8 @@ TorchTensor experts_impl(const TorchTensor& x, const TorchTensor& logits,
     auto list = static_cast<int2*>(jobs.mutable_data_ptr());
     const bool dma = observer && !direct;
     auto transfer = dma ? &ready::resources(x.get_device_index(),stream) : nullptr;
+    if (transfer && transfer->scope)
+        transfer->visit(state.const_data_ptr<int>(),pitch,observer->layer);
     ready::Ticket ticket{transfer,state.mutable_data_ptr<int>(),slots};
     ready::Route route{dma ? transfer->device : nullptr,addresses.const_data_ptr<int>()};
     Scores policy{active_heat, active_batch, counters ? counters + 6 : nullptr, dma};
@@ -244,6 +246,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
           "Tensor addresses, Tensor(a!) state, Tensor(b!) arena, bool direct, Tensor starts, "
           "Tensor(c!) heat, Tensor(d!) last, int step, int layer, Tensor? packed, Tensor(e!) counters, bool wide=False) -> Tensor");
     m.def("split_feedback(Tensor anchor, Tensor(a!) stats) -> ()");
+    m.def("refill_scope(Tensor(a!) state, bool begin) -> ()");
     m.def("cpu_open(Tensor anchor, int first, int sibling) -> ()");
     m.def("cpu_close(Tensor anchor) -> ()");
     m.def("moe(Tensor x, Tensor logits, Tensor cpu13, Tensor s13, Tensor cpu2, Tensor s2, "
@@ -252,6 +255,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(vmini, m) {
 
 STABLE_TORCH_LIBRARY_IMPL(vmini, CUDA, m) {
     m.impl("split_feedback", TORCH_BOX(&split_feedback));
+    m.impl("refill_scope", TORCH_BOX(ready::refill_scope));
     m.impl("cpu_open", TORCH_BOX(&cpu_open));
     m.impl("cpu_close", TORCH_BOX(&cpu_close));
     m.impl("choose_layers", TORCH_BOX(&choose_layers));

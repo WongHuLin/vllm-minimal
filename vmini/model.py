@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .cpu_experts import cpu_team, new_counters, read_counters, workers
+from .cpu_experts import cpu_team, new_counters, read_counters, refill_scope, workers
 from .pool import Pool
 from .weights import check_config, load
 
@@ -99,19 +99,21 @@ class LLM:
         ids = torch.tensor(list(chain.from_iterable(chunks)), device=self.device)
         residual = self.embedding[ids]
         x = ops.rms_norm(residual, self.layers[0].input_norm, self.eps)
-        for i, layer in enumerate(self.layers):
-            if i:
-                ops.fused_add_rms_norm(x, residual, layer.input_norm, self.eps)
-            q, k, v = ops.linear(x, *layer.qkv).split((4096, 512, 512), dim=-1)
-            q = ops.rms_norm(q.view(-1, 32, 128), layer.q_norm, self.eps)
-            k = ops.rms_norm(k.view(-1, 4, 128), layer.k_norm, self.eps)
-            ops.rotary_embedding(pos, q, k, self.rope)
-            attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
-            x = ops.linear(attn.flatten(1), *layer.out)
-            ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
-            x = ops.hybrid_moe(x, project(x, layer.gate), *layer.w13, *layer.w2,
-                               *self.pool.layer(i), starts, heat, selection.last,
-                               selection.step, i, layer.packed if use_cpu else None, self._counts, wide)
+        refill = use_cpu and (max_q == 1 or wide) and len(sizes) <= 32
+        with refill_scope(self.pool.state) if refill else nullcontext():
+            for i, layer in enumerate(self.layers):
+                if i:
+                    ops.fused_add_rms_norm(x, residual, layer.input_norm, self.eps)
+                q, k, v = ops.linear(x, *layer.qkv).split((4096, 512, 512), dim=-1)
+                q = ops.rms_norm(q.view(-1, 32, 128), layer.q_norm, self.eps)
+                k = ops.rms_norm(k.view(-1, 4, 128), layer.k_norm, self.eps)
+                ops.rotary_embedding(pos, q, k, self.rope)
+                attn = ops.attention(q, k, v.view(-1, 4, 128), self.pool.storage, slots[i], starts, lengths, pages[i], max_q)
+                x = ops.linear(attn.flatten(1), *layer.out)
+                ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
+                x = ops.hybrid_moe(x, project(x, layer.gate), *layer.w13, *layer.w2,
+                                   *self.pool.layer(i), starts, heat, selection.last,
+                                   selection.step, i, layer.packed if use_cpu else None, self._counts, wide)
         if order is not None:
             selection.heat.index_copy_(1, index, heat)
         selection.step += 1

@@ -1,6 +1,6 @@
-# vLLM Minimal · V5 计算感知的专家卸载
+# vLLM Minimal · V6 访问触发的专家回填
 
-单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。支持固定批次贪心生成和按给定时间到达的在线 FIFO 请求。默认按 KV 缺口借最少的槽。可选的计算感知策略会评估继续借槽是否值得。
+单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。支持固定批次贪心生成和按给定时间到达的在线 FIFO 请求。默认按 KV 缺口借最少的槽，保留可选的计算感知策略。有可用空槽时，CPU 正在计算的专家可以异步回填到 GPU，供下次访问使用。
 
 ## 版本
 
@@ -11,7 +11,8 @@
 | [V2](https://github.com/WongHuLin/vllm-minimal/tree/codex/V2-dynamic-memory-pool) | 动态互转专家槽与 KV 页，层间轮转、层内 LRU |
 | [V3](https://github.com/WongHuLin/vllm-minimal/tree/codex/V3-kv-expert-eviction) | 按存活请求的专家热度跨层选槽，各层驻留量可以不同 |
 | [V4](https://github.com/WongHuLin/vllm-minimal/tree/codex/V4-hybrid-expert-cache) | CPU/GPU 异构执行，按专家组分流、校准耗时，支持 GPU 读穿和按需 DMA |
-| V5（本分支） | 根据异构计算代价和 KV 需求决定借槽量，增加在线 FIFO 和计算感知准入 |
+| [V5](https://github.com/WongHuLin/vllm-minimal/tree/codex/V5-compute-aware-offload) | 根据异构计算代价和 KV 需求决定借槽量，增加在线 FIFO 和计算感知准入 |
+| V6（本分支） | KV 归还后，利用 CPU 计算窗口将访问到的专家异步填入 GPU 空槽 |
 
 ## 构建
 
@@ -67,6 +68,16 @@ print(outputs, model.online_stats)
 [估价器](csrc/cost.cpp)与实际分流共用[耗时公式](csrc/timing.h)。CPU 和 GPU 可重叠的部分取较晚的完成时间，GPU 一侧只追加未被计算掩盖的 DMA 等待、主存读穿和提交成本。必借时异步校准，其他需要比较的情形并行估价。没有可用的 SMT 同胞时，预测线程会与专家线程共享物理核。
 
 `online_stats` 统计抢占次数及重算 token。计算感知模式另记录必借、双分支比较和暂缓次数。不同的实测耗时可能改变准入决策。
+
+## KV 归还后的专家回填
+
+KV 归还先恢复空槽。已离场请求的热度会从后续排序中移除。V6 让真实访问触发搬运，保持现有借还顺序、GPU 按需回填和 CPU 分流结果。
+
+1. 纯解码的 [Top-8 路由](csrc/decode.cuh)按完整专家组分流，先保留驻留命中并分配 GPU 本步必需的回填。仅使用仍为空的同层物理槽。CPU 处理的专家按 EMA 降序分配剩余空槽，同分优先多 tile，再按 ID 排序。重复激活只搬一份权重。
+2. [独立 CUDA 流](csrc/stage.cuh)在 CPU 算子启动前异步提交 W13 和 W2，从锁页内存复制到已归还的三个 768 KiB 单元。W13 的两个单元可以不相邻。两个投影写完才发布专家 ID。当步沿用 CPU 结果，不重算或重复归约。
+3. 同一步内各层拥有独立单元。层循环结束或异常退出时，计算流等待所有已提交的回填，再读状态、归还或重借这些槽。独立调用单层算子时，在层末建立流依赖。无空槽或无 CPU 分流时不追加传输。后台和按需传输共享 PCIe 带宽，异步提交不保证全部时间被掩盖。
+
+`moe_stats["cpu_refills"]` 单列 CPU 触发的回填次数，属于 `cpu_experts` 的子集。当步仍记一次 miss。权重搬运总数为 `dma_refills + cpu_refills`，一次搬运 2.25 MiB，scale 常驻 GPU。仅在后续真实访问命中时才把该次访问计为 hit。
 
 ## 专家分流与传输
 
@@ -124,3 +135,5 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 运行 `python test_selection.py`，用本分支的全驻留算子逐位核对部分驻留输出，检查活跃请求的热度、选层、单 tile 读穿、DMA 替换和下一步命中。此项无需模型权重。
 
 `python -m unittest discover -s tests` 用 Python、NumPy 和 C++17 编译器检查调度、重算、并发估价以及决策翻转，无需 CUDA。`python test_online.py` 需要上面的模型和 CPU 环境，比较两种在线策略与固定批次全驻留基线，逐请求核对生成 token 和全词表 FP16 logits 摘要。
+
+`python test_refill.py` 只加载模型的第一层专家，构造指定路由检查 CPU 回填、GPU 需求优先、重复专家、非连续地址、同流复用、失败恢复及下一步命中。需要与 GPU 同 NUMA 的 32 个可用物理核和 AVX-512 FP16。

@@ -16,7 +16,7 @@ struct Scores {
     }
 };
 
-// Split estimates and GPU demand share the same order.
+// Split estimates, GPU demand and CPU refills share the same order.
 // Larger EMA wins, then multi-tile experts, then lower expert IDs.
 __device__ __forceinline__ int ema_tie(int id, int rows, int tile_size) {
     return id + (rows > tile_size ? 0 : experts);

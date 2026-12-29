@@ -98,11 +98,12 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
     offsets[e]=0;
     __syncthreads();
     if(!cold) {
+        // No GPU demand fills. CPU groups may still consume holes below.
         if(e<slots) state[pitch+e]=(old>=0 && masks[old]) ? 0 : min(state[pitch+e]+1,1000000000);
         if(count) tags[e]=hit*experts+e;
         if(!e){
             plan->active=plan->hits=0;
-            if(route.packet) route.packet->hits=route.packet->active=0;
+            if(route.packet) route.packet->hits=route.packet->active=route.packet->extra=0;
         }
     } else {
         rank=plan_ema(count,slots,state,plan,pitch,M,hsum,policy);
@@ -150,6 +151,45 @@ __global__ void compact_decode(const int* ids, int m, int slots, int pitch, int*
         }
         sorted[row]=p;
         if(row%M==0)owners[row/M]=tags[id];
+    }
+
+    // After GPU demand, only unclaimed holes can take CPU experts.
+    if constexpr (SplitCPU) {
+        if (!groups) return;
+        bool hole = e < slots && state[e] == -1;
+        int extra = min(groups, __syncthreads_count(hole));
+        if (!extra) return;
+
+        // The preceding CTA vote also fences the last reads of routing scratch.
+        int *holes = tags, *scores = resident, *ties = offsets;
+        int pos;
+        Scan(scratch).ExclusiveSum(int(hole), pos);
+        if (hole) holes[pos] = e;
+
+        // The original mask survives even after CPU routing clears count.
+        bool candidate = mask && !count;
+        int score = candidate ? __float_as_int(hsum) : -1;
+        int tie = ema_tie(e, splitcost::uses<Wide>(mask), M);
+        scores[e] = score;
+        ties[e] = tie;
+        __syncthreads();
+        if (!e) {
+            route.packet->extra = extra;
+            counters[13] += extra;
+        }
+        if (candidate) {
+            // Only read the secondary key on ties. Passing it eagerly
+            // to a comparator makes nvcc unroll the whole loop on SM86.
+            int r = 0;
+            for (int i = 0; i < experts; ++i)
+                r += scores[i] > score || (scores[i] == score && ties[i] < tie);
+            if (r < extra) {
+                int dest = holes[r];
+                state[pitch + dest] = 0;
+                // The copy stream publishes the owner after W2.
+                route.enqueue(plan->active + r, dest * experts + e);
+            }
+        }
     }
 }
 } // namespace

@@ -47,7 +47,7 @@ def compare(model, x, gate, owners, widths, wide=True):
     if misses == 1:
         assert stats["cpu_routes"] in (0, int((ids == next(iter(cold))).sum()))
     after = run(6)
-    assert after["misses"] == misses - stats["dma_refills"]
+    assert after["misses"] == misses - stats["dma_refills"] - stats["cpu_refills"]
     return stats
 
 

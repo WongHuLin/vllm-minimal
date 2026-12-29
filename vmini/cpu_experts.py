@@ -9,15 +9,16 @@ import torch
 
 
 def new_counters(device):
-    return torch.zeros(13, device=device, dtype=torch.int32)
+    return torch.zeros(14, device=device, dtype=torch.int32)
 
 
 def read_counters(counts):
     """Decode hybrid_moe's native layout and preserve the public stats order."""
     (routes, experts, eligible, split, bypass, misses, active, single, multi,
-     repeated, repeated_rows, peak, dynamic) = counts.tolist()
+     repeated, repeated_rows, peak, dynamic, cpu_refills) = counts.tolist()
+    # An expert refilled while the CPU computes it is already a CPU miss.
     return dict(activations=active, misses=misses, hits=active - misses,
-                dma_refills=misses - experts - bypass, read_only=bypass,
+                dma_refills=misses - experts - bypass, cpu_refills=cpu_refills, read_only=bypass,
                 read_only_single_tile=single, read_only_multi_tile=multi,
                 cpu_experts=experts, cpu_routes=routes, cpu_peak_routes=peak,
                 cpu_multi_experts=repeated, cpu_multi_routes=repeated_rows,
@@ -91,6 +92,16 @@ def workers(device, team):
             torch.ops.vmini.cpu_close(anchor)
     finally:
         os.sched_setaffinity(0, allowed)
+
+
+@contextmanager
+def refill_scope(state):
+    """Join background weight copies before returning the pool to the caller."""
+    torch.ops.vmini.refill_scope(state, True)
+    try:
+        yield
+    finally:
+        torch.ops.vmini.refill_scope(state, False)
 
 
 def pack_experts(get, layer):

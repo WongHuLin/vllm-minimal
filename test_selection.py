@@ -97,6 +97,7 @@ def compare_moe():
     stats = read_counters(counters)
     assert stats["activations"] == 24 and stats["misses"] == 16
     assert stats["read_only_single_tile"] == stats["read_only"] == stats["dma_refills"] == 8
+    assert stats["cpu_refills"] == 0
     print("PASS EMA repeated read-through, DMA replacement and reuse")
     return checked
 

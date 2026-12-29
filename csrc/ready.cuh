@@ -29,10 +29,13 @@ __device__ __forceinline__ bool wait(const unsigned* flag, unsigned epoch) {
     return __syncthreads_or(fallback);
 }
 
-// jobs[hits:active] feed the current GEMMs. Each job holds (tag, W13a, W13b, W2).
+// jobs[hits:active] feed the current GEMMs; jobs[active:active+extra]
+// fill empty slots for future steps. Each entry is (tag, W13a, W13b, W2).
 struct Packet {
-    int hits, active;
+    int hits, active, extra;
     int4 jobs[128];
+    // Immutable pinned source, disjoint from the per-layer scratch above.
+    alignas(64) int ids[128];
 };
 struct Route {
     Packet* packet;
@@ -43,7 +46,7 @@ struct Route {
     }
     __device__ int publish(int rank, int tag, int hits, int active) const {
         if (!packet) return tag;
-        if (!threadIdx.x) { packet->hits=hits; packet->active=active; }
+        if (!threadIdx.x) { packet->hits=hits; packet->active=active; packet->extra=0; }
         if (rank < hits || rank >= active) return tag;
         // EMA admits only into slots with no pending readers.
         enqueue(rank,tag);
