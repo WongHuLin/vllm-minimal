@@ -1,6 +1,17 @@
-# vLLM Minimal · V4 / 01 · 原 V3 选层
+# vLLM Minimal · V3 跨层专家选择
 
 单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。只提供固定批次的贪心生成。运行时使用 PyTorch、Triton、safetensors 和本地编译的 `vmini/ops.so`，不导入 vLLM Python 包。
+
+## 版本
+
+| 分支 | 这一版解决的问题 |
+| --- | --- |
+| [V0](https://github.com/WongHuLin/vllm-minimal/tree/codex/V0-minimal) | 全驻留的确定性推理基线 |
+| [V1](https://github.com/WongHuLin/vllm-minimal/tree/codex/V1-fixed-offload) | 各层固定相同数量的专家槽，只卸载权重，scale 留在 GPU |
+| [V2](https://github.com/WongHuLin/vllm-minimal/tree/codex/V2-dynamic-memory-pool) | 动态互转专家槽与 KV 页，层间轮转、层内 LRU |
+| [V3](https://github.com/WongHuLin/vllm-minimal/tree/codex/V3-kv-expert-eviction) | 按存活请求的专家热度跨层选槽，各层驻留量可以不同 |
+| [V4](https://github.com/WongHuLin/vllm-minimal/tree/codex/V4-hybrid-expert-cache) | 处理专家 miss，结合 CPU 分流、GPU 读穿和异步 DMA 回填 |
+| [V5](https://github.com/WongHuLin/vllm-minimal/tree/codex/V5-compute-aware-offload) | 根据 KV 缺口和异构计算代价决定借槽量，支持在线 FIFO 请求 |
 
 ## 构建
 
@@ -50,14 +61,8 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 
 批内每条请求只有一个查询位置时，FA2 将共享同一个 KV 头的 8 个查询头放在同一个线程块内。输入和输出按原步长寻址，无需转置拷贝。每组使用该请求实际的 KV 长度，包含刚写入的位置。多 token 及混合长度批次继续使用原有的因果掩码。
 
+## 验证
 
-## 单层验收
+运行 `python test_selection.py`，用本分支的全驻留 `moe` 逐位核对 `tracked_moe`。测试覆盖冷层优先、空槽优先、层内热度更新和请求退出。只需本分支的 `ops.so` 和一张 A10，无需加载模型权重。
 
-新增 `tracked_moe` 在原路由结果上逐 token 累加每请求热度，保留 `moe` 原接口作为对照。选择层时同步一次 GPU 热度与槽摘要。结束或抢占调用 `pool.release(keep)` 只保留存活请求热度，新增调用 `pool.admit(count)` 追加零热度；层级最近激活步按原 V3 保留。无完整请求调度器。
-
-在本分支构建以后，以下命令各自使用单独进程，先由原 V3 生成单层参考，再验证本分支。无需加载完整模型或生成请求。
-
-```bash
-python test_selection.py --ops "$BASE_OPS" --save --reference /tmp/v3-reference.pt
-python test_selection.py --original-quote "$QUOTE_SO" --reference /tmp/v3-reference.pt
-```
+每个请求逐 token 更新专家热度，半衰期为 8 个 token。借槽时汇总存活请求的热度。结束或抢占时 `pool.release(keep)` 移除离场请求的热度，新请求通过 `pool.admit(count)` 从零开始。最近激活步由同层共享。
