@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 from safetensors import safe_open
 
+from .cpu_experts import pack_experts
+
 
 def check_config(cfg):
     model = dict(model_type="qwen3_moe", hidden_size=2048, num_hidden_layers=48,
@@ -34,6 +36,7 @@ class Layer:
     gate: torch.Tensor
     w13: tuple
     w2: tuple
+    packed: torch.Tensor | None
 
 
 def pack(get, *names):
@@ -56,7 +59,21 @@ def pack(get, *names):
     return torch.ops.vmini.gptq_marlin_repack(w, w.size(0) * 8, w.size(1), 4, False), s
 
 
-def load(path, pool):
+def expert_weights(get, layer, pool=None):
+    """Pack one layer for GPU execution, optionally seeding its resident slots."""
+    prefix = f"model.layers.{layer}.mlp.experts."
+
+    def bank(*parts):
+        rows = [pack(get, *(f"{prefix}{e}.{part}_proj" for part in parts)) for e in range(128)]
+        weights, scales = (torch.stack(column) for column in zip(*rows))
+        if pool is not None:
+            pool.install(layer, parts == ("down",), weights)
+        return torch.empty_like(weights, device="cpu", pin_memory=True).copy_(weights), scales
+
+    return bank("gate", "up"), bank("down")
+
+
+def load(path, pool, use_cpu=False):
     with safe_open(path / "model.safetensors", framework="pt", device="cpu") as f:
         def fp16(key, *shape):
             t = f.get_tensor(key + ".weight")
@@ -67,23 +84,14 @@ def load(path, pool):
         def layer(i):
             prefix = f"model.layers.{i}."
             attn = prefix + "self_attn."
-            mlp = prefix + "mlp."
-
-            def bank(*parts):
-                rows = [pack(f.get_tensor, *(f"{mlp}experts.{e}.{p}_proj" for p in parts))
-                        for e in range(128)]
-                w, scales = (torch.stack(column) for column in zip(*rows))
-                pool.install(i, parts == ("down",), w)
-                host = torch.empty_like(w, device="cpu", pin_memory=True).copy_(w)
-                return host, scales
-
             return Layer(
                 fp16(prefix + "input_layernorm", 2048),
                 pack(f.get_tensor, *(attn + p + "_proj" for p in "qkv")),
                 fp16(attn + "q_norm", 128), fp16(attn + "k_norm", 128),
                 pack(f.get_tensor, attn + "o_proj"),
                 fp16(prefix + "post_attention_layernorm", 2048),
-                fp16(mlp + "gate", 128, 2048), bank("gate", "up"), bank("down"),
+                fp16(prefix + "mlp.gate", 128, 2048), *expert_weights(f.get_tensor, i, pool),
+                pack_experts(f.get_tensor, i) if use_cpu else None,
             )
 
         return (fp16("model.embed_tokens", 151936, 2048), [layer(i) for i in range(48)],

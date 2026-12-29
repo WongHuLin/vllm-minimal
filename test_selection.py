@@ -5,12 +5,13 @@ from pathlib import Path
 
 import torch
 
+from vmini.cpu_experts import new_counters, read_counters
 from vmini.pool import Pool
 from vmini.selection import Selection
 
 gpu = "cuda"
 ops = torch.ops.vmini
-cases = [(1, 1), (4, 1), (16, 1), (32, 1), (5, 13), (32, 17), (32, 32)]
+cases = [(1, 1), (4, 1), (16, 1), (32, 1), (33, 1), (5, 13), (32, 17), (32, 32)]
 
 
 def bank(slots, h13, h2):
@@ -49,12 +50,15 @@ def compare_moe():
         partial = bank(96, w13, w2)
         # Poison non-resident storage; stale units must never be read.
         partial[2][torch.arange(384, device=gpu) % 128 >= 96] = 0
+        counters = new_counters(gpu)
 
         expected = torch.zeros((batch, 128), dtype=torch.float32)
         active = torch.zeros((m, 128), dtype=torch.float32)
         active.scatter_(1, ids.cpu(), 1.0)
         for t in range(2):
-            actual = ops.tracked_moe(x, gate, *weights, *partial, starts, sel.heat[0], sel.last[0], t)
+            actual = ops.hybrid_moe(
+                x, gate, *weights, *partial, starts, sel.heat, sel.last, t, 0, None, counters
+            )
             assert torch.equal(ref.view(torch.int16), actual.view(torch.int16)), (case, t)
             checked += ref.numel()
             for item in active.reshape(batch, tokens, 128).unbind(1):
@@ -64,6 +68,36 @@ def compare_moe():
         keep = list(range(batch - 1, -1, -2))
         shrunk = sel.resize(keep, 1).cpu()
         assert torch.equal(shrunk[0, :-1], expected[keep]) and not shrunk[:, -1].count_nonzero()
+
+    # Low-scoring repeats still bypass the cache, even at 16 rows.
+    starts = torch.arange(17, dtype=torch.int32, device=gpu)
+    gate = torch.zeros(16, 128, **kw)
+    gate[:, 120:] = 10
+    x = torch.randn(16, 2048, **kw)
+    ref = ops.moe(x, gate, *weights, *full)
+    partial = bank(8, w13, w2)
+    ids = partial[1][0, :8]
+    sel.begin(16)
+    sel.heat[0, :, :8].fill_(4.0)
+    counters = new_counters(gpu)
+
+    def step(t):
+        y = ops.hybrid_moe(x, gate, *weights, *partial, starts, sel.heat, sel.last, t, 0, None, counters)
+        assert torch.equal(y.view(torch.int16), ref.view(torch.int16))
+
+    step(0)
+    assert ids.tolist() == list(range(8))
+    stats = read_counters(counters)
+    assert stats["activations"] == stats["misses"] == 8
+    assert stats["read_only_single_tile"] == stats["read_only"] == 8
+    sel.heat.zero_()
+    step(1)
+    assert ids.tolist() == list(range(120, 128))
+    step(2)
+    stats = read_counters(counters)
+    assert stats["activations"] == 24 and stats["misses"] == 16
+    assert stats["read_only_single_tile"] == stats["read_only"] == stats["dma_refills"] == 8
+    print("PASS EMA repeated read-through, DMA replacement and reuse")
     return checked
 
 
