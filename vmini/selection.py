@@ -29,7 +29,9 @@ class Selection:
     def choose(self, count, slots, state, prefill):
         if prefill:
             return [i % 48 for i in range(count)]
-        # Match the number of waves needed with uniform residency.
+        # Match V3's uniform-residency wave count. floor <= avg, hence
+        # sum(max(0, s - floor) for s in slots) >= count even for skewed layers.
+        # This only ranks feasible donors; it cannot refuse a physical loan.
         width = min(self.heat.size(1) * 8, 128)
         avg = (sum(slots) - count) // 48
         waves = (width + avg - 1) // avg

@@ -2,6 +2,7 @@
 # Qwen3 MoE computations adapted from vLLM and MoE Infer, see NOTICE.
 """Single-GPU greedy inference. The caller supplies token IDs."""
 import json
+from contextlib import closing, nullcontext
 from itertools import accumulate, chain
 from pathlib import Path
 
@@ -54,6 +55,7 @@ class LLM:
         self.embedding, self.layers, self.norm, self.head = load(path, self.pool, self.cpu_team is not None)
         self._counts = new_counters(self.embedding.device)
         self.device = self.embedding.device
+        self.online_stats = {}
         self.eps = cfg["rms_norm_eps"]
         self.context = cfg["max_position_embeddings"]
         generation = path / "generation_config.json"
@@ -68,8 +70,22 @@ class LLM:
         """Read the last generation's counters. No host readback during decoding."""
         return read_counters(self._counts)
 
-    def _step(self, chunks, offsets, lengths, use_cpu=False, *, wide=False):
-        pages = self.pool.reserve(lengths)
+    def _step(self, chunks, offsets, lengths, use_cpu=False, order=None, *, wide=False):
+        selection = self.pool.selection
+        if order is None:
+            pages, heat = self.pool.reserve(lengths), selection.heat
+        else:
+            # Mixed prefill may skip blocked decodes. Reserve for the entire
+            # pool, but gather page tables and heat only for forwarded rows.
+            counts = [len(row) * 16 for row in self.pool.rows]
+            for j, n in zip(order, lengths, strict=True):
+                counts[j] = n
+            index = torch.tensor(order, dtype=torch.long, device=self.device)
+            pages = self.pool.reserve(counts).index_select(1, index)
+            if pages.stride(0) % 4:
+                size = pages.size(1) * pages.size(2)
+                pages = torch.nn.functional.pad(pages.flatten(1), (0, -size % 4))[:, :size].view_as(pages)
+            heat = selection.heat.index_select(1, index)
         sizes = list(map(len, chunks))
         starts = torch.tensor(list(accumulate(sizes, initial=0)), dtype=torch.int32, device=self.device)
         positions = list(map(range, offsets, lengths))
@@ -83,7 +99,6 @@ class LLM:
         ids = torch.tensor(list(chain.from_iterable(chunks)), device=self.device)
         residual = self.embedding[ids]
         x = ops.rms_norm(residual, self.layers[0].input_norm, self.eps)
-        selection = self.pool.selection
         for i, layer in enumerate(self.layers):
             if i:
                 ops.fused_add_rms_norm(x, residual, layer.input_norm, self.eps)
@@ -95,8 +110,10 @@ class LLM:
             x = ops.linear(attn.flatten(1), *layer.out)
             ops.fused_add_rms_norm(x, residual, layer.post_norm, self.eps)
             x = ops.hybrid_moe(x, project(x, layer.gate), *layer.w13, *layer.w2,
-                               *self.pool.layer(i), starts, selection.heat, selection.last,
+                               *self.pool.layer(i), starts, heat, selection.last,
                                selection.step, i, layer.packed if use_cpu else None, self._counts, wide)
+        if order is not None:
+            selection.heat.index_copy_(1, index, heat)
         selection.step += 1
         ops.fused_add_rms_norm(x, residual, self.norm, self.eps)
         # A multi-row decode needs a prediction at every input position.
@@ -141,3 +158,25 @@ class LLM:
             return result
         finally:
             self.pool.release([])
+
+    def _feedback(self):
+        torch.ops.vmini.split_feedback(self._counts, self._split_stats)
+        return self._split_stats.tolist()
+
+    @torch.inference_mode()
+    def generate_online(self, prompts, arrivals=None, *, max_tokens=32, max_length=None, policy="physical"):
+        """Generate in FIFO order. Arrivals are offsets in seconds. Use 'compute' for V5-D."""
+        from .online import run
+        if policy not in ("physical", "compute"):
+            raise ValueError("policy must be 'physical' or 'compute'")
+        if policy == "compute" and self.cpu_team is None:
+            raise ValueError("The compute policy requires CPU experts")
+        limit = self.context if max_length is None else max_length
+        with torch.cuda.device(self.device), workers(self.device, self.cpu_team):
+            controller = nullcontext()
+            if policy == "compute":
+                from .policy import ComputePolicy
+                self._split_stats = torch.empty(3, dtype=torch.float32, device="cpu")
+                controller = closing(ComputePolicy(self.pool, self.cpu_team))
+            with controller as active:
+                return run(self, prompts, arrivals, max_tokens, limit, active)

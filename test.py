@@ -1,15 +1,65 @@
 """Run with MODEL=/path/to/Qwen3-30B-A3B-GPTQ-Int4 python test.py."""
 import os
 import unittest
+from unittest.mock import patch
+from pathlib import Path
 
 import torch
 
 from vmini import LLM
+from vmini.pool import Pool
 
 # Fixed prompts and greedy tokens from the FP16 invariant reference.
 FRANCE = [785, 6722, 315, 9625, 374]
 MATH = [14880, 100768, 220, 16, 22, 488, 220, 17, 20, 1773]
 CODE = [750, 75698, 1445, 982, 257]
+
+
+class TestPhysicalCapacity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.ops.load_library(str(Path(__file__).resolve().parent / "vmini/ops.so"))
+
+    def test_limits(self):
+        for slots in (0, 1.5, True, 129):
+            with self.assertRaises(ValueError):
+                Pool(slots, 1)
+        with self.assertRaises(ValueError):
+            Pool(1, 0)
+        self.assertEqual(Pool(1, 1).capacity, 1)
+        self.assertEqual(Pool(3, 1, min_avg_slots=2).capacity, 73)
+
+    @torch.inference_mode()
+    def test_last_loan_and_reuse(self):
+        p = Pool(3, 1)  # Non-aligned pitch, capacity of 145 pages.
+        p.begin(2)
+        p.reserve([16, 16])
+        self.assertEqual(p.slots, [2] + [3] * 47)
+        # Force a failure after donors are published but before KV writes.
+        before = vars(p).copy()
+        with patch("vmini.pool.torch.nn.functional.pad", side_effect=RuntimeError("injected")):
+            with self.assertRaisesRegex(RuntimeError, "injected"):
+                p.reserve([16 * 144, 16])
+        for key, value in before.items():
+            self.assertIs(getattr(p, key), value)
+        original = p.page_ids[:, 1].clone()
+        for _ in range(2):
+            p.reserve([16 * 144, 16])
+            self.assertEqual(p.slots, [1] * 48)
+            self.assertEqual((p.used, p.borrowed), (145, 96))
+            self.assertTrue(torch.equal(p.page_ids[:, p.rows[1][0]], original))
+            with self.assertRaisesRegex(ValueError, "KV requires"):
+                p.reserve([16 * 144 + 1, 16])
+            self.assertEqual((p.used, p.borrowed), (145, 96))
+            p.release([1])
+            self.assertEqual(p.slots, [3] * 48)
+            self.assertTrue(torch.equal(p.page_ids[:, 0], original))
+            owned = torch.cat((p.units[p.state[:, 0] != -2].flatten(), p.pairs.flatten(), p.free))
+            self.assertTrue(torch.equal(owned.sort().values, torch.arange(len(p.storage), device="cuda")))
+            p.admit(1)
+            p.release([1, 0])
+        p.release([])
+        self.assertEqual((p.used, p.borrowed), (0, 0))
 
 
 class TestGreedy(unittest.TestCase):
@@ -263,7 +313,7 @@ class TestPool(unittest.TestCase):
         p.begin(1)
         try:
             p.reserve([16 * p.capacity])
-            self.assertEqual(sum(p.slots), 4608)
+            self.assertEqual(p.slots, [1] * 48)
             with self.assertRaises(ValueError):
                 p.reserve([16 * p.capacity + 1])
             with self.assertRaises(ValueError):

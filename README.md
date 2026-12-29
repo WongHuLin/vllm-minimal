@@ -1,6 +1,6 @@
-# vLLM Minimal · V4 · CPU/GPU 异构执行
+# vLLM Minimal · V5 计算感知的专家卸载
 
-单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。只提供固定批次的贪心生成。运行时使用 PyTorch、Triton、safetensors 和本地编译的 `vmini/ops.so`、`vmini/cpu.so`，不导入 vLLM Python 包。
+单卡 A10，Qwen3-30B-A3B GPTQ v1（对称 INT4、group 128、FP16）。支持固定批次贪心生成和按给定时间到达的在线 FIFO 请求。默认按 KV 缺口借最少的槽。可选的计算感知策略会评估继续借槽是否值得。
 
 ## 版本
 
@@ -10,17 +10,18 @@
 | [V1](https://github.com/WongHuLin/vllm-minimal/tree/codex/V1-fixed-offload) | 各层固定相同数量的专家槽，只卸载权重，scale 留在 GPU |
 | [V2](https://github.com/WongHuLin/vllm-minimal/tree/codex/V2-dynamic-memory-pool) | 动态互转专家槽与 KV 页，层间轮转、层内 LRU |
 | [V3](https://github.com/WongHuLin/vllm-minimal/tree/codex/V3-kv-expert-eviction) | 按存活请求的专家热度跨层选槽，各层驻留量可以不同 |
-| V4（本分支） | CPU/GPU 异构执行，按专家组分流、校准耗时，支持 GPU 读穿和按需 DMA |
+| [V4](https://github.com/WongHuLin/vllm-minimal/tree/codex/V4-hybrid-expert-cache) | CPU/GPU 异构执行，按专家组分流、校准耗时，支持 GPU 读穿和按需 DMA |
+| V5（本分支） | 根据异构计算代价和 KV 需求决定借槽量，增加在线 FIFO 和计算感知准入 |
 
 ## 构建
 
-实测环境为 Linux、Python 3.12、CUDA 12.6、PyTorch 2.13.0+cu126、Triton 3.7.1、safetensors 0.8.0。需要 nvcc、CUDA 驱动开发库、宿主 C++ 编译器、Intel oneAPI icpx 2025.1、Git 和 patch。CPU 算子按 Sapphire Rapids 编译，即使运行时关闭 CPU 分流，构建也需要 icpx。准备三份外部源码，放在仓库外。
+实测环境为 Linux、Python 3.12、CUDA 12.6、PyTorch 2.13.0+cu126、Triton 3.7.1、safetensors 0.8.0。需要 NumPy、nvcc、CUDA 驱动开发库、宿主 C++ 编译器、Intel oneAPI icpx 2025.1、Git 和 patch。CPU 算子按 Sapphire Rapids 编译，即使运行时关闭 CPU 分流，构建也需要 icpx。准备三份外部源码，放在仓库外。
 
 - [vLLM](https://github.com/vllm-project/vllm/tree/77154ca6116ae34cbfe314beef1016bde9b63989) 的干净 Git 工作树。
 - [vLLM FlashAttention](https://github.com/vllm-project/flash-attention/tree/b273a02621d3c94bc747df67204f591b67f38fae) 的 `csrc/flash_attn/src` 头文件目录。
 - [CUTLASS](https://github.com/NVIDIA/cutlass) 的 `include` 目录，实测版本 4.5.0。
 
-在仓库根目录运行。构建从固定版本的上游源码中选取需要的模板，只编译本模型使用的算子。切换版本或升级后须重新编译两份动态库，保存在同一目录。
+在仓库根目录运行。构建从固定版本的上游源码中选取需要的模板，只编译本模型使用的算子。切换版本或升级后须重新编译 `vmini/ops.so`、`vmini/cpu.so` 和 `vmini/libcost.so`。运行时无需外部调度器或 vLLM Python 包。
 
 ```bash
 export CXX=/opt/intel/oneapi/compiler/2025.1/bin/icpx
@@ -32,7 +33,7 @@ CUDA_VISIBLE_DEVICES=0 python test_hybrid.py
 
 ## 推理
 
-权重目录需要 `config.json` 和单文件 `model.safetensors`。输入和输出均为按请求排列的 token ID 列表。输出只含新生成的 token，包括触发停止的 EOS。一次预填最多 16,384 个 token，同一实例在创建它的 CUDA 流上串行使用。
+权重目录需要 `config.json` 和单文件 `model.safetensors`。输入和输出均为按请求排列的 token ID 列表。输出只含新生成的 token，包括触发停止的 EOS。固定批次的预填总计最多 16,384 个 token，同一实例在创建它的 CUDA 流上串行使用。
 
 ```python
 import os
@@ -44,6 +45,28 @@ print(tokens, model.pool.peak_pages, model.moe_stats)
 ```
 
 本分支默认使用动态池和 V4 缺失处理。`LLM(path)` 等同于 `LLM(path, gpu_expert_slots=128, kv_base_pages=0)`。每层上限为 1–128 个槽。初始 KV 页数可以为 0，若每层仅一个槽则至少需要一页。CPU 锁页内存保存 13.5 GiB 的打包权重，所有 scale 常驻 GPU。
+
+## 在线请求
+
+```python
+prompts = [[785, 6722, 315, 9625, 374], [750, 75698, 1445, 982, 257]]
+outputs = model.generate_online(prompts, arrivals=[0.0, 0.1], max_tokens=32,
+                                policy="compute")
+print(outputs, model.online_stats)
+```
+
+`arrivals` 为相对在线循环开始的秒数，按非递减顺序排列。省略时全部同时到达。`max_length` 限制每条请求的总长度，默认采用模型上限。`max_tokens=None` 允许生成到 EOS 或总长度上限。单条请求的 KV 超出整池容量时会报错并释放本批资源。
+
+两种策略共用[同一套 FIFO](vmini/scheduler.py)，最多并发 32 条，每步合计最多处理 1,024 行，长提示词分块执行。两者都只在写 KV 时按实际缺口借槽。策略仅给出当步可用的页数，不修改队列顺序、页表或 Attention。
+
+- `policy="physical"` 是默认策略，开放物理可用容量，对应 V5-A。固定批次的 `generate()` 也沿用该借槽规则。
+- `policy="compute"` 对应 V5-D，需启用 CPU 专家。它根据当前队列、KV 占用、热度和已完成的测量，分别预测保持容量与满足本次缺口的有效输出速率。已承诺的写入、恢复和必要进展优先。其他情况下，借槽收益低于维持现状时暂缓放行。
+
+[决策逻辑](vmini/policy.py)先模拟 2–10 步，再按已观察的完成率估计距下一次释放的时间。分子只计新增输出，分母计入预填、解码、未完成的重算及预测区间内的计算代价。纯解码时，设两边每步输出为 B₀、B₁，耗时为 T₀、T₁。借槽条件 B₁/T₁ ≥ B₀/T₀ 在 B₀ > 0 时等价于 ΔT/T₀ ≤ ΔB/B₀。该判据是短期预测，无法保证全局吞吐最优或缩短排队时间。
+
+[估价器](csrc/cost.cpp)与实际分流共用[耗时公式](csrc/timing.h)。CPU 和 GPU 可重叠的部分取较晚的完成时间，GPU 一侧只追加未被计算掩盖的 DMA 等待、主存读穿和提交成本。必借时异步校准，其他需要比较的情形并行估价。没有可用的 SMT 同胞时，预测线程会与专家线程共享物理核。
+
+`online_stats` 统计抢占次数及重算 token。计算感知模式另记录必借、双分支比较和暂缓次数。不同的实测耗时可能改变准入决策。
 
 ## 专家分流与传输
 
@@ -63,10 +86,26 @@ print(tokens, model.pool.peak_pages, model.moe_stats)
 
 A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 行分块，512 至 2,047 行使用 32 行分块，从 2,048 行开始使用 48 行分块。稠密投影和专家计算均保持 K 维归约顺序不变。
 
+## 驻留下限的推导
+
+每层至少保留一个**可寻址的槽**。[MoE 内核](csrc/moe.cu)要求 `slots > 0`，计划索引使用 `first / slots`。归还后的槽可以为空，不保证其中已有可命中的权重。
+
+设初始全局槽数为 S₀，初始可用 KV 页数为 P₀。专家槽占三个 768 KiB 单元，一页 KV 占两个单元。U = 3S₀ + 2P₀ 只计可互转的空间，常驻 scale、外部工作区和服务端保留页另计。P 是当前实际需要持有的 KV 页数，单请求每 16 个 token 向上取整。
+
+```text
+最大可用 KV 页数    Pmax = floor((U - 3 × 48) / 2)
+必须借出的最少槽数  L    = ceil(2 × max(P - P₀, 0) / 3)
+可保留的最多槽数    S    = S₀ - L
+```
+
+当 0 ≤ P ≤ Pmax 时，借出少于 L 个槽会使可用单元不足。[动态池](vmini/pool.py)允许跨层捐槽和非连续寻址，按上述缺口借出，归还时凑够三个空闲单元就还原一槽。只要仍有未还槽，操作完成后就剩不到三个空闲单元，故 S 达到上界。当 P = Pmax 时只能留 48 槽，其中任何一层再硬保留一个槽都会排除这个可行状态。因此，对当前内核，既要可执行又要保留全部 KV 容量，逐层硬下限只能是 1。
+
+这个边界保证给定 P 时借得最少。它没有保证吞吐最佳、零抢占或首发延迟。若某层激活 a 个不同专家，且在指定时间内 CPU、DMA 和 GPU 读穿合计最多可处理 K 个未命中的完整专家组，那么至少需要 max(1, a − K) 个槽。这个必要条件依赖路由、硬件和时间预算，不能直接把历史平均处理量当作 K。
+
 ## 借还规则
 
 - 共享池大小为 `108 MiB × 每层槽数上限 + 1.5 MiB × 初始页数`，不含其他参数和工作区。每个单元为 768 KiB。W13 初次装载时占相邻的两个单元，归还后的两个地址可以不连续。W2 使用一个单元。KV 每 16 个 token 计两个单元，分别供前后 24 层使用。同一请求同一步新增的页按层紧邻排布，单元内先存 K 再存 V。扩容只追加新地址，原页不重排。
-- 从 128 槽起步时默认全局保留至少 4,608 槽。可用 `min_avg_slots=80` 复现 V4 实验的全局 3,840 槽下限，允许各层非均匀分配。首次预填轮转借出。后续借槽按存活请求逐专家热度之和、最近激活步和专家 ID 选层，限制每层的执行波次。层内先借空槽，再按 LRU 淘汰。其他起始容量默认保留每层一槽的测试边界。需求超出容量时，在写入前抛出 ValueError 并归还借槽。
+- 默认按 KV 实际缺口借出，每层只保留内核寻址必需的一个槽。以每层 128 槽起步，最多借出 6,096 槽，增加 9,144 个 KV 页。显式设置 `min_avg_slots=80` 可恢复全局 3,840 槽下限，允许各层非均匀分配。首次预填轮转借出。后续借槽按存活请求逐专家热度之和、最近激活步和专家 ID 选层，限制每层的执行波次。层内先借空槽，再按 LRU 淘汰。选层的波次约束不高于本次借出后的平均槽数向下取整，因而不会阻止物理可行的借出。超出容量时，reserve 在写入前抛出 ValueError 并保留原池状态。
 - 请求结束时直接释放单元，凑齐三个就逆序归还一槽。保留专家与存活 KV 的地址不变。批次结束时容量全部恢复，缺失权重按需回填。
 - 初始 128 槽且从未借出过槽的层，直接按专家 ID 寻址，更新使用年龄并跳过回填。借出过槽的层即使恢复到 128 槽，仍通过缓存状态判断命中，避免误读空槽。
 
@@ -83,3 +122,5 @@ A10 上按输入行数选择 Marlin 的 M 维分块。少于 512 行使用 16 �
 设置 `MODEL` 并保留 32 个物理核后运行 `python test_wide.py`，核对重复专家、非连续权重、低驻留、超过 256 路的分流及 289 行回退。
 
 运行 `python test_selection.py`，用本分支的全驻留算子逐位核对部分驻留输出，检查活跃请求的热度、选层、单 tile 读穿、DMA 替换和下一步命中。此项无需模型权重。
+
+`python -m unittest discover -s tests` 用 Python、NumPy 和 C++17 编译器检查调度、重算、并发估价以及决策翻转，无需 CUDA。`python test_online.py` 需要上面的模型和 CPU 环境，比较两种在线策略与固定批次全驻留基线，逐请求核对生成 token 和全词表 FP16 logits 摘要。

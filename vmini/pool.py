@@ -18,10 +18,13 @@ def _indices(layers, positions, device):
 
 class Pool:
     def __init__(self, slots, base_pages, min_avg_slots=None):
+        if type(slots) is not int or not 1 <= slots <= 128:
+            raise ValueError("gpu_expert_slots must be an integer in [1, 128]")
         if type(base_pages) is not int or base_pages < 0:
             raise ValueError("kv_base_pages must be a nonnegative integer")
         if min_avg_slots is None:
-            min_avg_slots = 96 if slots == 128 else 1
+            # The current expert kernel indexes waves by first // slots.
+            min_avg_slots = 1
         if type(min_avg_slots) is not int or not 1 <= min_avg_slots <= slots:
             raise ValueError("min_avg_slots must be between 1 and gpu_expert_slots")
         if slots == min_avg_slots and not base_pages:

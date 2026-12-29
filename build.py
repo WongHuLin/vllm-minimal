@@ -1,4 +1,4 @@
-"""Build the SM86 CUDA operators and the optional HT execution path."""
+"""Build the SM86 and CPU operators plus the host-only admission estimator."""
 import argparse
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -88,6 +88,10 @@ def build(vllm, fa2, cutlass, out):
     subprocess.run(["nvcc", "--shared", *objects, f"-L{TORCH / 'lib'}",
                     str(cpu), "-Xlinker", "-rpath", "-Xlinker", "$ORIGIN",
                     "-lcuda", "-ltorch_cpu", "-ltorch_cuda", "-lc10", "-lc10_cuda", "-o", lib], check=True)
+    cost = out / "libcost.so"
+    subprocess.run(["c++", "-std=c++17", "-O3", "-ffp-contract=off", "-fPIC", "-shared",
+                    CSRC / "cost.cpp", "-o", cost], check=True)
+    cost.replace(ROOT / "vmini/libcost.so")
     cpu.replace(ROOT / "vmini/cpu.so")
     lib.replace(ROOT / "vmini/ops.so")
 
